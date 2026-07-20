@@ -1,0 +1,6 @@
+@NexusCommerce.API_HostAddress = http://localhost:5247
+
+GET {{NexusCommerce.API_HostAddress}}/weatherforecast/
+Accept: application/json
+
+###

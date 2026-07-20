@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/NexusCommerce.API/NexusCommerce.API.csproj" />
+    <Project Path="src/NexusCommerce.Application/NexusCommerce.Application.csproj" />
+    <Project Path="src/NexusCommerce.Domain/NexusCommerce.Domain.csproj" />
+    <Project Path="src/NexusCommerce.Infrastructure/NexusCommerce.Infrastructure.csproj" />
+    <Project Path="src/NexusCommerce.Shared/NexusCommerce.Shared.csproj" />
+  </Folder>
+</Solution>

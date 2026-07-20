@@ -1,0 +1,4 @@
+# Copilot Instructions
+
+## Diretrizes de projeto
+- NexusCommerce project context: API e-commerce pedagógica com arquitetura Clean + DDD + CQRS + EDA. Tech stack: C# (.NET 10 in workspace), PostgreSQL (EF Core) for writes, MongoDB for read projections, AWS SQS/SNS for mensageria, MediatR, Result Pattern. Rules: Aggregate roots (Order, Product) separados; Orders store only ProductId; Value Objects as sealed records; entidades sem setters públicos; estado alterado via métodos de negócio; privilégios de C# 12/13 (construtores primários/records). Solution layers: NexusCommerce.Domain (core sem dependências externas), NexusCommerce.Application, NexusCommerce.Infrastructure, NexusCommerce.API. Manter checklist de documentação pós-implementação (métodos, decisões técnicas, pontos de atenção, débito técnico).
