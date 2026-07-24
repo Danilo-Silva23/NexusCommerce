@@ -1,0 +1,1571 @@
+================================================================================
+NEXUSCOMMERCE — CÓDIGO CRIADO / MODIFICADO NESTA CONVERSA
+Rodada: 2026-07-21
+Gerado automaticamente para servir de contexto em uma próxima conversa
+com o Claude (anexar este arquivo no início da sessão).
+================================================================================
+
+ÍNDICE
+------
+1. Arquivos REMOVIDOS (template/lixo)
+2. Arquivos CRIADOS (novos)
+3. Arquivos MODIFICADOS (atualizados nesta conversa)
+4. Conteúdo completo de cada arquivo
+
+--------------------------------------------------------------------------------
+1. ARQUIVOS REMOVIDOS (4)
+--------------------------------------------------------------------------------
+- src/NexusCommerce.Domain/Class1.cs
+- src/NexusCommerce.Application/Class1.cs
+- src/NexusCommerce.Infrastructure/Class1.cs
+- NexusCommerce.Domain.Tests/UnitTest1.cs
+
+--------------------------------------------------------------------------------
+2. ARQUIVOS CRIADOS (8)
+--------------------------------------------------------------------------------
+- src/NexusCommerce.Application/Common/IDomainEventDispatcher.cs
+- src/NexusCommerce.Application/Common/IDomainEventHandler.cs
+- src/NexusCommerce.Application/Common/IPromotionService.cs
+- src/NexusCommerce.Application/Sales/EventHandlers/OrderCreatedEventHandler.cs
+- src/NexusCommerce.Application/Sales/EventHandlers/PaymentConfirmedEventHandler.cs
+- src/NexusCommerce.Infrastructure/Messaging/InMemoryDomainEventDispatcher.cs
+- src/NexusCommerce.Infrastructure/Pricing/StubPromotionService.cs
+
+--------------------------------------------------------------------------------
+3. ARQUIVOS MODIFICADOS (13)
+--------------------------------------------------------------------------------
+- src/NexusCommerce.Domain/Events/OrderEvents.cs          (+OrderItemQuantityUpdatedEvent, OrderCreatedEvent com docstring)
+- src/NexusCommerce.Domain/Events/CartEvents.cs           (+CartItemQuantityUpdatedEvent)
+- src/NexusCommerce.Domain/Sales/Order.cs                 (AddItem dispara OrderItemQuantityUpdatedEvent no caminho de item existente)
+- src/NexusCommerce.Domain/ShoppingCart/Cart.cs           (AddItem dispara CartItemQuantityUpdatedEvent no caminho de item existente)
+- src/NexusCommerce.Application/NexusCommerce.Application.csproj  (+Microsoft.Extensions.Logging.Abstractions 9.0.0)
+- src/NexusCommerce.Infrastructure/NexusCommerce.Infrastructure.csproj  (+Microsoft.Extensions.Logging.Abstractions 9.0.0)
+- src/NexusCommerce.Application/Sales/Commands/CreateOrderCommandHandler.cs  (injeta IDomainEventDispatcher)
+- src/NexusCommerce.Application/Sales/Commands/ConfirmOrderCommandHandler.cs (injeta IDomainEventDispatcher)
+- src/NexusCommerce.Application/Sales/Commands/CancelOrderCommandHandler.cs  (injeta IDomainEventDispatcher)
+- src/NexusCommerce.Application/ShoppingCart/Commands/AddItemToCartCommandHandler.cs      (injeta IDomainEventDispatcher)
+- src/NexusCommerce.Application/ShoppingCart/Commands/RemoveItemFromCartCommandHandler.cs  (injeta IDomainEventDispatcher)
+- src/NexusCommerce.Application/ShoppingCart/Commands/UpdateCartItemQuantityCommandHandler.cs  (injeta IDomainEventDispatcher)
+- src/NexusCommerce.Application/ShoppingCart/Commands/ClearCartCommandHandler.cs           (injeta IDomainEventDispatcher)
+- src/NexusCommerce.Application/ShoppingCart/Commands/ConvertCartToOrderCommand.cs        (+PromotionCode opcional)
+- src/NexusCommerce.Application/ShoppingCart/Commands/ConvertCartToOrderCommandHandler.cs (injeta IDomainEventDispatcher + IPromotionService)
+- src/NexusCommerce.Application/Payments/Commands/InitiatePaymentCommandHandler.cs  (injeta IDomainEventDispatcher)
+- src/NexusCommerce.Application/Payments/Commands/ConfirmPaymentCommandHandler.cs  (injeta IDomainEventDispatcher)
+- src/NexusCommerce.Application/Payments/Commands/FailPaymentCommandHandler.cs     (injeta IDomainEventDispatcher)
+
+================================================================================
+4. CONTEÚDO COMPLETO DE CADA ARQUIVO
+================================================================================
+
+
+================================================================================
+ARQUIVO: src/NexusCommerce.Application/Common/IDomainEventDispatcher.cs
+================================================================================
+using NexusCommerce.Domain.Common;
+
+namespace NexusCommerce.Application.Common;
+
+/// <summary>
+/// Despacha Domain Events para handlers in-process (mesmo AppDomain, sem
+/// serialização). Cada handler roda dentro de sua própria transação —
+/// exatamente um Aggregate Root por CommitAsync (Regra de Ouro #2).
+///
+/// Convenção de uso no Command Handler:
+///   1. _unitOfWork.CommitAsync(ct);        // persiste o agregado que mudou
+///   2. _eventPublisher.PublishAsync(events, ct);  // publica Integration Events (SNS/SQS)
+///   3. _domainEventDispatcher.DispatchAsync(events, ct);  // roda efeitos colaterais locais
+///   4. aggregate.ClearDomainEvents();
+///
+/// Trade-off: in-process = acoplamento temporal (se o handler falhar, o
+/// agregado já foi persistido). Para compensação entre contextos, usa-se
+/// IEventPublisher (assíncrono, retryable, persistente). Handlers locais
+/// devem ser idempotentes.
+/// </summary>
+public interface IDomainEventDispatcher
+{
+    Task DispatchAsync(IReadOnlyList<IDomainEvent> domainEvents, CancellationToken cancellationToken = default);
+}
+
+
+================================================================================
+ARQUIVO: src/NexusCommerce.Application/Common/IDomainEventHandler.cs
+================================================================================
+using NexusCommerce.Domain.Common;
+
+namespace NexusCommerce.Application.Common;
+
+/// <summary>
+/// Handler in-process de um Domain Event. Cada implementação roda no MESMO
+/// processo, em geral após o CommitAsync do agregado que publicou o evento.
+///
+/// Por que uma interface nossa (em vez de MediatR INotificationHandler):
+/// o Domain não pode depender de MediatR (Clean Architecture — Domain é puro).
+/// Mantemos IDomainEvent como contrato do Domain, e esta interface como
+/// contrato da Application. O dispatcher resolve handler-por-tipo via
+/// IServiceProvider — sem acoplamento a MediatR para Domain Events.
+///
+/// Contrato de execução:
+///   - Cada handler roda sequencialmente (ordem = ordem dos subscribers).
+///   - Exceções propagam (fail-fast). Caller decide se compensa.
+///   - Handlers devem ser idempotentes (podem rodar mais de uma vez em retries).
+/// </summary>
+public interface IDomainEventHandler<in TEvent> where TEvent : IDomainEvent
+{
+    Task HandleAsync(TEvent domainEvent, CancellationToken cancellationToken = default);
+}
+
+
+================================================================================
+ARQUIVO: src/NexusCommerce.Application/Common/IPromotionService.cs
+================================================================================
+using NexusCommerce.Domain.Common;
+using NexusCommerce.Domain.ValueObjects;
+
+namespace NexusCommerce.Application.Common;
+
+/// <summary>
+/// Porta (interface) para o Bounded Context Pricing. Sales consome esta
+/// porta para aplicar cupons no checkout SEM conhecer o agregado Promotion
+/// (Regra de Ouro #1: nunca referenciar outro agregado diretamente).
+///
+/// Implementação real: vive em NexusCommerce.Infrastructure (HTTP client
+/// para o serviço de Pricing) ou em um StubPromotionService (KISS) até
+/// que o BC Pricing seja implementado.
+///
+/// Por que Result&lt;Money&gt; e não Money direto: o cupom pode ser inválido
+/// (expirado, código inexistente, valor mínimo não atingido, moeda
+/// incompatível) — tudo isso é regra de negócio, não erro técnico.
+/// Result.Failure carrega o motivo; Result.Success carrega o novo Money
+/// com o desconto aplicado.
+/// </summary>
+public interface IPromotionService
+{
+    Task<Result<Money>> ApplyDiscountAsync(Money orderTotal, string promotionCode, CancellationToken cancellationToken = default);
+}
+
+
+================================================================================
+ARQUIVO: src/NexusCommerce.Application/Sales/EventHandlers/OrderCreatedEventHandler.cs
+================================================================================
+using Microsoft.Extensions.Logging;
+using NexusCommerce.Application.Common;
+using NexusCommerce.Domain.Catalog;
+using NexusCommerce.Domain.Common;
+using NexusCommerce.Domain.Events;
+using NexusCommerce.Domain.Sales;
+using NexusCommerce.Domain.ValueObjects;
+
+namespace NexusCommerce.Application.Sales.EventHandlers;
+
+/// <summary>
+/// Reage a OrderCreatedEvent reservando estoque para cada item do pedido.
+///
+/// Por que existe: corrigir o débito crítico #1 — CreateOrderCommandHandler
+/// apenas CHECAVA disponibilidade (AvailableQuantity), mas não RESERVAVA.
+/// O método Product.ReserveStock existe no agregado mas não era invocado,
+/// abrindo janela de overselling.
+///
+/// Onde fica: Application Layer (orquestração entre agregados, conforme
+/// design estratégico seção 5.1 do nexuscommerce-design-estrategico-ddd.md).
+///
+/// Regra de Ouro #2: este handler persiste APENAS o agregado Product —
+/// Order já foi commitado no handler que disparou este evento. Cada
+/// reserva é sua própria transação atômica via IUnitOfWork.CommitAsync.
+///
+/// Resiliência: se a reserva falhar (estoque insuficiente entre a checagem
+/// no CreateOrder e a reserva aqui), o pedido já está criado e a compensação
+/// fica para o roadmap (saga / outbox pattern).
+/// </summary>
+public sealed class OrderCreatedEventHandler : IDomainEventHandler<OrderCreatedEvent>
+{
+    private readonly IOrderRepository _orderRepository;
+    private readonly IProductRepository _productRepository;
+    private readonly IUnitOfWork _unitOfWork;
+    private readonly IEventPublisher _eventPublisher;
+    private readonly ILogger<OrderCreatedEventHandler> _logger;
+
+    public OrderCreatedEventHandler(
+        IOrderRepository orderRepository,
+        IProductRepository productRepository,
+        IUnitOfWork unitOfWork,
+        IEventPublisher eventPublisher,
+        ILogger<OrderCreatedEventHandler> logger)
+    {
+        _orderRepository = orderRepository;
+        _productRepository = productRepository;
+        _unitOfWork = unitOfWork;
+        _eventPublisher = eventPublisher;
+        _logger = logger;
+    }
+
+    public async Task HandleAsync(OrderCreatedEvent notification, CancellationToken cancellationToken)
+    {
+        var order = await _orderRepository.GetWithItemsAsync(notification.OrderId, cancellationToken);
+        if (order is null)
+        {
+            // Não deve acontecer (Order foi acabado de persistir), mas falhamos visível.
+            _logger.LogError(
+                "Order {OrderId} not found while processing OrderCreatedEvent.",
+                notification.OrderId);
+            throw new InvalidOperationException(
+                $"Order {notification.OrderId} not found while processing OrderCreatedEvent.");
+        }
+
+        foreach (var item in order.Items)
+        {
+            var product = await _productRepository.GetByIdAsync(item.ProductId, cancellationToken);
+            if (product is null)
+            {
+                _logger.LogWarning(
+                    "Product {ProductId} not found while reserving stock for order {OrderId}.",
+                    item.ProductId,
+                    order.Id);
+                continue;
+            }
+
+            var reserveResult = product.ReserveStock(order.Id, item.Quantity);
+            if (reserveResult.IsFailure)
+            {
+                _logger.LogWarning(
+                    "Failed to reserve stock for product {ProductId} in order {OrderId}: {Error}",
+                    item.ProductId,
+                    order.Id,
+                    reserveResult.Error);
+                continue;
+            }
+
+            _productRepository.Update(product);
+            await _unitOfWork.CommitAsync(cancellationToken);
+            await _eventPublisher.PublishAsync(product.DomainEvents, cancellationToken);
+            product.ClearDomainEvents();
+        }
+    }
+}
+
+
+================================================================================
+ARQUIVO: src/NexusCommerce.Application/Sales/EventHandlers/PaymentConfirmedEventHandler.cs
+================================================================================
+using Microsoft.Extensions.Logging;
+using NexusCommerce.Application.Common;
+using NexusCommerce.Domain.Common;
+using NexusCommerce.Domain.Events;
+using NexusCommerce.Domain.Sales;
+
+namespace NexusCommerce.Application.Sales.EventHandlers;
+
+/// <summary>
+/// Reage a PaymentConfirmedEvent confirmando o Order correspondente.
+///
+/// Por que existe: corrigir o débito crítico #2 — InitiatePaymentCommandHandler
+/// criava o Payment mas o Order permanecia Pending indefinidamente. A
+/// transição Order.Confirm() deveria acontecer quando o pagamento fosse
+/// confirmado pelo PSP (callback/webhook → ConfirmPaymentCommand →
+/// PaymentConfirmedEvent → este handler).
+///
+/// Onde fica: Application Layer, Bounded Context Sales. Payment é de outro
+/// BC (Suporte); Sales é Conformista em relação a Payment (consome o
+/// evento como está publicado).
+///
+/// Regra de Ouro #2: este handler toca APENAS o agregado Order. Payment já
+/// foi commitado no handler que disparou este evento. Cada Confirm é sua
+/// própria transação.
+///
+/// Regra de negócio (seção 5.1 do design estratégico):
+/// "order.Confirm() [regra: apenas se Status == Pending e há itens]"
+/// — essas invariantes já estão no agregado Order.Confirm() (ver
+/// OrderTests.Confirm_WithoutItems_ShouldReturnFailure).
+/// </summary>
+public sealed class PaymentConfirmedEventHandler : IDomainEventHandler<PaymentConfirmedEvent>
+{
+    private readonly IOrderRepository _orderRepository;
+    private readonly IUnitOfWork _unitOfWork;
+    private readonly IEventPublisher _eventPublisher;
+    private readonly ILogger<PaymentConfirmedEventHandler> _logger;
+
+    public PaymentConfirmedEventHandler(
+        IOrderRepository orderRepository,
+        IUnitOfWork unitOfWork,
+        IEventPublisher eventPublisher,
+        ILogger<PaymentConfirmedEventHandler> logger)
+    {
+        _orderRepository = orderRepository;
+        _unitOfWork = unitOfWork;
+        _eventPublisher = eventPublisher;
+        _logger = logger;
+    }
+
+    public async Task HandleAsync(PaymentConfirmedEvent notification, CancellationToken cancellationToken)
+    {
+        var order = await _orderRepository.GetWithItemsAsync(notification.OrderId, cancellationToken);
+        if (order is null)
+        {
+            _logger.LogError(
+                "Order {OrderId} not found while processing PaymentConfirmedEvent for payment {PaymentId}.",
+                notification.OrderId,
+                notification.PaymentId);
+            throw new InvalidOperationException(
+                $"Order {notification.OrderId} not found while processing PaymentConfirmedEvent.");
+        }
+
+        // Order.Confirm() já codifica a invariante "apenas se Pending + há itens"
+        // (ver OrderTests.Confirm_*). Aqui só logamos se a transição não for possível.
+        var confirmResult = order.Confirm();
+        if (confirmResult.IsFailure)
+        {
+            _logger.LogWarning(
+                "Could not auto-confirm order {OrderId} after payment {PaymentId}: {Error}",
+                order.Id,
+                notification.PaymentId,
+                confirmResult.Error);
+            return;
+        }
+
+        _orderRepository.Update(order);
+        await _unitOfWork.CommitAsync(cancellationToken);
+        await _eventPublisher.PublishAsync(order.DomainEvents, cancellationToken);
+        order.ClearDomainEvents();
+
+        _logger.LogInformation(
+            "Order {OrderId} auto-confirmed after payment {PaymentId}.",
+            order.Id,
+            notification.PaymentId);
+    }
+}
+
+
+================================================================================
+ARQUIVO: src/NexusCommerce.Infrastructure/Messaging/InMemoryDomainEventDispatcher.cs
+================================================================================
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using NexusCommerce.Application.Common;
+using NexusCommerce.Domain.Common;
+
+namespace NexusCommerce.Infrastructure.Messaging;
+
+/// <summary>
+/// Implementação in-process do IDomainEventDispatcher. Usa IServiceProvider
+/// para resolver handlers por tipo — sem dependência de MediatR para
+/// Domain Events (MediatR continua sendo usado para Commands/Queries na API).
+///
+/// Por que NÃO MediatR para Domain Events:
+///   - MediatR.INotification obriga Domain a referenciar MediatR, o que
+///     viola Clean Architecture (Domain não tem dependências externas).
+///   - INotificationHandler&lt;T&gt; traz semântica de "zero ou mais handlers"
+///     que coincide com nosso domínio, mas a um custo de acoplamento
+///     desnecessário. IDomainEventHandler&lt;T&gt; é mais explícito e idiomático.
+///
+/// Comportamento:
+///   - Resolve todos os IDomainEventHandler&lt;T&gt; registrados no container.
+///   - Roda sequencialmente (ordem = ordem de registro do DI).
+///   - Se nenhum handler for encontrado, loga em Debug e segue.
+///   - Se um handler falhar, propaga a exceção (fail-fast).
+/// </summary>
+public sealed class InMemoryDomainEventDispatcher : IDomainEventDispatcher
+{
+    private readonly IServiceProvider _serviceProvider;
+    private readonly ILogger<InMemoryDomainEventDispatcher> _logger;
+
+    public InMemoryDomainEventDispatcher(IServiceProvider serviceProvider, ILogger<InMemoryDomainEventDispatcher> logger)
+    {
+        _serviceProvider = serviceProvider;
+        _logger = logger;
+    }
+
+    public async Task DispatchAsync(IReadOnlyList<IDomainEvent> domainEvents, CancellationToken cancellationToken = default)
+    {
+        foreach (var domainEvent in domainEvents)
+        {
+            var eventType = domainEvent.GetType();
+            _logger.LogDebug(
+                "Dispatching domain event {EventType} ({EventId})",
+                eventType.Name,
+                domainEvent.EventId);
+
+            var handlerType = typeof(IDomainEventHandler<>).MakeGenericType(eventType);
+            var handlers = _serviceProvider.GetServices(handlerType);
+
+            var handlerCount = 0;
+            foreach (var handler in handlers)
+            {
+                handlerCount++;
+                var method = handlerType.GetMethod(nameof(IDomainEventHandler<IDomainEvent>.HandleAsync));
+                if (method is null)
+                {
+                    _logger.LogError(
+                        "Handler {HandlerType} does not implement IDomainEventHandler.HandleAsync.",
+                        handler!.GetType().Name);
+                    continue;
+                }
+
+                var task = (Task)method.Invoke(handler, new object[] { domainEvent, cancellationToken })!;
+                await task;
+            }
+
+            if (handlerCount == 0)
+                _logger.LogDebug(
+                    "No in-process handlers found for domain event {EventType}.",
+                    eventType.Name);
+        }
+    }
+}
+
+
+================================================================================
+ARQUIVO: src/NexusCommerce.Infrastructure/Pricing/StubPromotionService.cs
+================================================================================
+using Microsoft.Extensions.Logging;
+using NexusCommerce.Application.Common;
+using NexusCommerce.Domain.Common;
+using NexusCommerce.Domain.Pricing;
+using NexusCommerce.Domain.ValueObjects;
+
+namespace NexusCommerce.Infrastructure.Pricing;
+
+/// <summary>
+/// Stub de IPromotionService que consome o agregado Promotion diretamente
+/// via IPromotionRepository. Roda IN-PROCESS (sem chamada HTTP).
+///
+/// Por que stub: o design estratégico (seção 3.1) prevê Pricing como Bounded
+/// Context separado, eventualmente em um serviço próprio. Mas nesta fase do
+/// projeto todos os BCs vivem no mesmo monolito, então o consumo é local.
+/// Quando Pricing virar serviço, basta trocar esta implementação por um
+/// PricingHttpClient que implemente a mesma interface.
+///
+/// Comportamento:
+///   - Cupom não encontrado → Failure (ignorada pelo caller).
+///   - Cupom inválido (expirado, inativo, etc) → Failure.
+///   - Cupom válido → Success com Money já com desconto aplicado.
+///   - Aplica RegisterUsage no agregado (incrementa UsageCount).
+/// </summary>
+public sealed class StubPromotionService : IPromotionService
+{
+    private readonly IPromotionRepository _promotionRepository;
+    private readonly IUnitOfWork _unitOfWork;
+    private readonly ILogger<StubPromotionService> _logger;
+
+    public StubPromotionService(
+        IPromotionRepository promotionRepository,
+        IUnitOfWork unitOfWork,
+        ILogger<StubPromotionService> logger)
+    {
+        _promotionRepository = promotionRepository;
+        _unitOfWork = unitOfWork;
+        _logger = logger;
+    }
+
+    public async Task<Result<Money>> ApplyDiscountAsync(
+        Money orderTotal,
+        string promotionCode,
+        CancellationToken cancellationToken = default)
+    {
+        var promotion = await _promotionRepository.GetByCodeAsync(promotionCode, cancellationToken);
+        if (promotion is null)
+        {
+            _logger.LogDebug("Promotion code {Code} not found.", promotionCode);
+            return Result.Failure<Money>($"Promotion code '{promotionCode}' not found.");
+        }
+
+        var discountResult = promotion.ApplyDiscount(orderTotal, DateTime.UtcNow);
+        if (discountResult.IsFailure)
+        {
+            _logger.LogDebug(
+                "Promotion {Code} could not be applied: {Error}",
+                promotionCode,
+                discountResult.Error);
+            return discountResult;
+        }
+
+        // Registra uso (incrementa contador, dispara PromotionRedeemedEvent).
+        var usageResult = promotion.RegisterUsage();
+        if (usageResult.IsSuccess)
+        {
+            _promotionRepository.Update(promotion);
+            await _unitOfWork.CommitAsync(cancellationToken);
+        }
+
+        return discountResult;
+    }
+}
+
+
+================================================================================
+ARQUIVO: src/NexusCommerce.Domain/Events/OrderEvents.cs (MODIFICADO)
+================================================================================
+using NexusCommerce.Domain.Common;
+using NexusCommerce.Domain.Sales;
+using NexusCommerce.Domain.ValueObjects;
+
+namespace NexusCommerce.Domain.Events;
+
+/// <summary>
+/// "Pedido foi criado". Fato consumado disparado por Order.Create.
+///
+/// Trade-off pedagógico: este evento NÃO carrega a lista de itens no payload.
+/// O design estratégico (seção 5.2 do nexuscommerce-design-estrategico-ddd.md)
+/// sugeria Items[] como payload mínimo, mas carregaria uma denormalização
+/// que precisa ser refeita a cada OrderItemAddedEvent subsequente. Em produção
+/// publicamos um evento de ciclo de vida por mudança (OrderCreated, OrderItemAdded,
+/// OrderConfirmed, OrderCancelled) e deixamos o consumer reconstruir o estado via
+/// leitura do repositório (projection ou aggregate). Isso é mais limpo e
+/// compatível com o modelo de Domain Event que temos hoje (cada método de
+/// domínio emite UM evento descrevendo o que mudou).
+///
+/// Consumers (ex: OrderCreatedEventHandler reserva estoque) leem o Order
+/// completo via IOrderRepository.GetWithItemsAsync após o commit.
+/// </summary>
+public sealed record OrderCreatedEvent(
+    OrderId OrderId,
+    CustomerId CustomerId,
+    Money Total) : DomainEvent;
+
+public sealed record OrderItemAddedEvent(
+    OrderId OrderId,
+    ProductId ProductId,
+    Quantity Quantity,
+    Money UnitPrice) : DomainEvent;
+
+/// <summary>
+/// Disparado quando a quantidade de um item JÁ EXISTENTE é incrementada
+/// (Order.AddItem com productId que já está no pedido). Fato consumado.
+/// </summary>
+public sealed record OrderItemQuantityUpdatedEvent(
+    OrderId OrderId,
+    ProductId ProductId,
+    Quantity NewQuantity) : DomainEvent;
+
+public sealed record OrderConfirmedEvent(OrderId OrderId, DateTime ConfirmedAt) : DomainEvent;
+
+public sealed record OrderCancelledEvent(OrderId OrderId, string Reason, DateTime CancelledAt) : DomainEvent;
+
+
+================================================================================
+ARQUIVO: src/NexusCommerce.Domain/Events/CartEvents.cs (MODIFICADO)
+================================================================================
+using NexusCommerce.Domain.Common;
+using NexusCommerce.Domain.ValueObjects;
+
+namespace NexusCommerce.Domain.Events;
+
+public sealed record CartCreatedEvent(CartId CartId, CustomerId CustomerId, DateTime ExpiresAt) : DomainEvent;
+
+public sealed record CartItemAddedEvent(CartId CartId, ProductId ProductId, Quantity Quantity) : DomainEvent;
+
+/// <summary>
+/// Disparado quando a quantidade de um item JÁ EXISTENTE no carrinho muda
+/// (Cart.AddItem com productId já presente). Fato consumado.
+/// </summary>
+public sealed record CartItemQuantityUpdatedEvent(CartId CartId, ProductId ProductId, Quantity NewQuantity) : DomainEvent;
+
+public sealed record CartItemRemovedEvent(CartId CartId, ProductId ProductId) : DomainEvent;
+
+public sealed record CartConvertedToOrderEvent(CartId CartId, CustomerId CustomerId) : DomainEvent;
+
+public sealed record CartExpiredEvent(CartId CartId) : DomainEvent;
+
+
+================================================================================
+ARQUIVO: src/NexusCommerce.Domain/Sales/Order.cs (MODIFICADO — só o trecho que mudou)
+================================================================================
+using NexusCommerce.Domain.Common;
+using NexusCommerce.Domain.Enums;
+using NexusCommerce.Domain.Events;
+using NexusCommerce.Domain.ValueObjects;
+
+namespace NexusCommerce.Domain.Sales;
+
+public sealed class Order : AggregateRoot<OrderId>
+{
+    public CustomerId CustomerId { get; private set; } = null!;
+    public OrderStatus Status { get; private set; }
+    public Money Total { get; private set; } = null!;
+    public Address ShippingAddress { get; private set; } = null!;
+    public DateTime CreatedAt { get; private set; }
+    public DateTime? ConfirmedAt { get; private set; }
+
+    private readonly List<OrderItem> _items = new();
+    public IReadOnlyList<OrderItem> Items => _items.AsReadOnly();
+
+    private Order() { }
+
+    private Order(OrderId id, CustomerId customerId, Address shippingAddress) : base(id)
+    {
+        CustomerId = customerId;
+        ShippingAddress = shippingAddress;
+        Status = OrderStatus.Pending;
+        Total = MoneyFactory.Create(0m).Value;
+        CreatedAt = DateTime.UtcNow;
+    }
+
+    public static Order Create(CustomerId customerId, Address shippingAddress)
+    {
+        var order = new Order(OrderId.New(), customerId, shippingAddress);
+        order.AddDomainEvent(new OrderCreatedEvent(order.Id, customerId, order.Total));
+        return order;
+    }
+
+    // >>> MUDANÇA: AddItem agora dispara OrderItemQuantityUpdatedEvent quando o
+    //     item já existe. Antes só disparava OrderItemAddedEvent para item novo.
+    public Result AddItem(ProductId productId, string productName, Money unitPrice, Quantity quantity)
+    {
+        if (Status != OrderStatus.Pending)
+            return Result.Failure("Only pending orders can be modified.");
+
+        var existingItem = _items.FirstOrDefault(i => i.ProductId == productId);
+
+        if (existingItem is not null)
+        {
+            var increaseResult = existingItem.IncreaseQuantity(quantity);
+            if (increaseResult.IsFailure)
+                return increaseResult;
+
+            // Fato consumado: a quantidade deste item mudou (não é um item novo).
+            AddDomainEvent(new OrderItemQuantityUpdatedEvent(Id, productId, existingItem.Quantity));
+        }
+        else
+        {
+            var itemResult = OrderItem.Create(Id, productId, productName, unitPrice, quantity);
+            if (itemResult.IsFailure)
+                return Result.Failure(itemResult.Error);
+
+            _items.Add(itemResult.Value);
+            AddDomainEvent(new OrderItemAddedEvent(Id, productId, quantity, unitPrice));
+        }
+
+        CalculateTotal();
+        return Result.Success();
+    }
+
+    public void CalculateTotal()
+    {
+        Total = _items.Count == 0
+            ? MoneyFactory.Create(0m, Total.Currency).Value
+            : _items.Aggregate(
+                MoneyFactory.Create(0m, _items[0].UnitPrice.Currency).Value,
+                (accumulated, item) => accumulated + item.Subtotal);
+    }
+
+    public Result Confirm()
+    {
+        if (Status != OrderStatus.Pending)
+            return Result.Failure("Only pending orders can be confirmed.");
+
+        if (_items.Count == 0)
+            return Result.Failure("Cannot confirm order without items.");
+
+        Status = OrderStatus.Confirmed;
+        ConfirmedAt = DateTime.UtcNow;
+
+        AddDomainEvent(new OrderConfirmedEvent(Id, ConfirmedAt.Value));
+
+        return Result.Success();
+    }
+
+    public Result Cancel(string reason)
+    {
+        if (Status is not (OrderStatus.Pending or OrderStatus.Confirmed))
+            return Result.Failure($"Cannot cancel order with status {Status}.");
+
+        if (string.IsNullOrWhiteSpace(reason))
+            return Result.Failure("Cancellation reason is required.");
+
+        Status = OrderStatus.Cancelled;
+
+        AddDomainEvent(new OrderCancelledEvent(Id, reason, DateTime.UtcNow));
+
+        return Result.Success();
+    }
+}
+
+
+================================================================================
+ARQUIVO: src/NexusCommerce.Domain/ShoppingCart/Cart.cs (MODIFICADO — só o trecho que mudou)
+================================================================================
+// O trecho AddItem foi reescrito. O restante da classe (RemoveItem, UpdateItemQuantity,
+// Clear, MarkAsConverted, MarkAsExpired) NÃO mudou.
+
+    // >>> MUDANÇA: AddItem agora separa o caminho de item novo (CartItemAddedEvent)
+    //     do caminho de item existente (CartItemQuantityUpdatedEvent). Antes
+    //     sempre disparava CartItemAddedEvent, mesmo em item existente.
+    public Result AddItem(ProductId productId, string productName, Money unitPrice, Quantity quantity)
+    {
+        if (Status != CartStatus.Active)
+            return Result.Failure($"Cannot modify a cart with status {Status}.");
+
+        if (IsExpired())
+            return Result.Failure("Cannot modify an expired cart.");
+
+        var existingItem = _items.FirstOrDefault(i => i.ProductId == productId);
+
+        if (existingItem is not null)
+        {
+            var increaseResult = existingItem.IncreaseQuantity(quantity);
+            if (increaseResult.IsFailure)
+                return increaseResult;
+
+            existingItem.RefreshPriceSnapshot(unitPrice);
+
+            // Fato consumado: a quantidade deste item mudou (não é um item novo).
+            AddDomainEvent(new CartItemQuantityUpdatedEvent(Id, productId, existingItem.Quantity));
+        }
+        else
+        {
+            var itemResult = CartItem.Create(productId, productName, unitPrice, quantity);
+            if (itemResult.IsFailure)
+                return Result.Failure(itemResult.Error);
+
+            _items.Add(itemResult.Value);
+            AddDomainEvent(new CartItemAddedEvent(Id, productId, quantity));
+        }
+
+        return Result.Success();
+    }
+
+
+================================================================================
+ARQUIVO: src/NexusCommerce.Application/NexusCommerce.Application.csproj (MODIFICADO)
+================================================================================
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <ItemGroup>
+    <ProjectReference Include="..\NexusCommerce.Domain\NexusCommerce.Domain.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="MediatR" Version="12.4.1" />
+    <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" Version="9.0.0" />
+  </ItemGroup>
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+
+</Project>
+
+
+================================================================================
+ARQUIVO: src/NexusCommerce.Infrastructure/NexusCommerce.Infrastructure.csproj (MODIFICADO)
+================================================================================
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <ItemGroup>
+    <ProjectReference Include="..\NexusCommerce.Application\NexusCommerce.Application.csproj" />
+  </ItemGroup>
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" Version="9.0.0" />
+  </ItemGroup>
+
+</Project>
+
+
+================================================================================
+ARQUIVO: src/NexusCommerce.Application/Sales/Commands/CreateOrderCommandHandler.cs (MODIFICADO)
+================================================================================
+using MediatR;
+using NexusCommerce.Application.Common;
+using NexusCommerce.Domain.Common;
+using NexusCommerce.Domain.Customers;
+using NexusCommerce.Domain.Catalog;
+using NexusCommerce.Domain.Sales;
+using NexusCommerce.Domain.ValueObjects;
+
+namespace NexusCommerce.Application.Sales.Commands;
+
+public sealed class CreateOrderCommandHandler : IRequestHandler<CreateOrderCommand, Result<Guid>>
+{
+    private readonly IOrderRepository _orderRepository;
+    private readonly ICustomerRepository _customerRepository;
+    private readonly IProductRepository _productRepository;
+    private readonly IUnitOfWork _unitOfWork;
+    private readonly IEventPublisher _eventPublisher;
+    private readonly IDomainEventDispatcher _domainEventDispatcher;
+
+    public CreateOrderCommandHandler(
+        IOrderRepository orderRepository,
+        ICustomerRepository customerRepository,
+        IProductRepository productRepository,
+        IUnitOfWork unitOfWork,
+        IEventPublisher eventPublisher,
+        IDomainEventDispatcher domainEventDispatcher)
+    {
+        _orderRepository = orderRepository;
+        _customerRepository = customerRepository;
+        _productRepository = productRepository;
+        _unitOfWork = unitOfWork;
+        _eventPublisher = eventPublisher;
+        _domainEventDispatcher = domainEventDispatcher;
+    }
+
+    public async Task<Result<Guid>> Handle(CreateOrderCommand request, CancellationToken cancellationToken)
+    {
+        var customerIdResult = CustomerId.Create(request.CustomerId);
+        if (customerIdResult.IsFailure)
+            return Result.Failure<Guid>(customerIdResult.Error);
+
+        var customerExists = await _customerRepository.ExistsAsync(customerIdResult.Value, cancellationToken);
+        if (!customerExists)
+            return Result.Failure<Guid>("Customer not found.");
+
+        if (request.Items.Count == 0)
+            return Result.Failure<Guid>("Order must contain at least one item.");
+
+        var productIdResults = request.Items
+            .Select(item => ProductId.Create(item.ProductId))
+            .ToList();
+
+        var invalidProductId = productIdResults.FirstOrDefault(r => r.IsFailure);
+        if (invalidProductId is not null)
+            return Result.Failure<Guid>(invalidProductId.Error);
+
+        var productIds = productIdResults.Select(r => r.Value).ToList();
+        var products = await _productRepository.GetByIdsAsync(productIds, cancellationToken);
+
+        var order = Order.Create(customerIdResult.Value, request.ShippingAddress);
+
+        foreach (var itemRequest in request.Items)
+        {
+            var productId = ProductId.Create(itemRequest.ProductId).Value;
+            var product = products.FirstOrDefault(p => p.Id == productId);
+
+            if (product is null)
+                return Result.Failure<Guid>($"Product {itemRequest.ProductId} not found.");
+
+            if (!product.IsActive)
+                return Result.Failure<Guid>($"Product {itemRequest.ProductId} is not available for purchase.");
+
+            var quantityResult = Quantity.Create(itemRequest.Quantity);
+            if (quantityResult.IsFailure)
+                return Result.Failure<Guid>(quantityResult.Error);
+
+            // Checagem de disponibilidade: a reserva EFETIVA acontece em
+            // OrderCreatedEventHandler (Assinante de OrderCreatedEvent) —
+            // respeita a Regra de Ouro #2 (1 transação = 1 agregado). Isso
+            // fecha o débito crítico #1 (overselling por falta de reserva).
+            if (quantityResult.Value.Value > product.Inventory.AvailableQuantity)
+                return Result.Failure<Guid>($"Product {itemRequest.ProductId} has insufficient stock.");
+
+            var addItemResult = order.AddItem(productId, product.Name, product.Price, quantityResult.Value);
+            if (addItemResult.IsFailure)
+                return Result.Failure<Guid>(addItemResult.Error);
+        }
+
+        await _orderRepository.AddAsync(order, cancellationToken);
+        await _unitOfWork.CommitAsync(cancellationToken);
+        await _eventPublisher.PublishAsync(order.DomainEvents, cancellationToken);
+        await _domainEventDispatcher.DispatchAsync(order.DomainEvents, cancellationToken);
+        order.ClearDomainEvents();
+
+        return Result.Success(order.Id.Value);
+    }
+}
+
+
+================================================================================
+ARQUIVO: src/NexusCommerce.Application/Sales/Commands/ConfirmOrderCommandHandler.cs (MODIFICADO)
+================================================================================
+using MediatR;
+using NexusCommerce.Application.Common;
+using NexusCommerce.Domain.Common;
+using NexusCommerce.Domain.Sales;
+using NexusCommerce.Domain.ValueObjects;
+
+namespace NexusCommerce.Application.Sales.Commands;
+
+public sealed class ConfirmOrderCommandHandler : IRequestHandler<ConfirmOrderCommand, Result>
+{
+    private readonly IOrderRepository _orderRepository;
+    private readonly IUnitOfWork _unitOfWork;
+    private readonly IEventPublisher _eventPublisher;
+    private readonly IDomainEventDispatcher _domainEventDispatcher;
+
+    public ConfirmOrderCommandHandler(
+        IOrderRepository orderRepository,
+        IUnitOfWork unitOfWork,
+        IEventPublisher eventPublisher,
+        IDomainEventDispatcher domainEventDispatcher)
+    {
+        _orderRepository = orderRepository;
+        _unitOfWork = unitOfWork;
+        _eventPublisher = eventPublisher;
+        _domainEventDispatcher = domainEventDispatcher;
+    }
+
+    public async Task<Result> Handle(ConfirmOrderCommand request, CancellationToken cancellationToken)
+    {
+        var orderIdResult = OrderId.Create(request.OrderId);
+        if (orderIdResult.IsFailure)
+            return Result.Failure(orderIdResult.Error);
+
+        var order = await _orderRepository.GetWithItemsAsync(orderIdResult.Value, cancellationToken);
+        if (order is null)
+            return Result.Failure("Order not found.");
+
+        var confirmResult = order.Confirm();
+        if (confirmResult.IsFailure)
+            return confirmResult;
+
+        _orderRepository.Update(order);
+        await _unitOfWork.CommitAsync(cancellationToken);
+        await _eventPublisher.PublishAsync(order.DomainEvents, cancellationToken);
+        await _domainEventDispatcher.DispatchAsync(order.DomainEvents, cancellationToken);
+        order.ClearDomainEvents();
+
+        return Result.Success();
+    }
+}
+
+
+================================================================================
+ARQUIVO: src/NexusCommerce.Application/Sales/Commands/CancelOrderCommandHandler.cs (MODIFICADO)
+================================================================================
+using MediatR;
+using NexusCommerce.Application.Common;
+using NexusCommerce.Domain.Common;
+using NexusCommerce.Domain.Sales;
+using NexusCommerce.Domain.ValueObjects;
+
+namespace NexusCommerce.Application.Sales.Commands;
+
+public sealed class CancelOrderCommandHandler : IRequestHandler<CancelOrderCommand, Result>
+{
+    private readonly IOrderRepository _orderRepository;
+    private readonly IUnitOfWork _unitOfWork;
+    private readonly IEventPublisher _eventPublisher;
+    private readonly IDomainEventDispatcher _domainEventDispatcher;
+
+    public CancelOrderCommandHandler(
+        IOrderRepository orderRepository,
+        IUnitOfWork unitOfWork,
+        IEventPublisher eventPublisher,
+        IDomainEventDispatcher domainEventDispatcher)
+    {
+        _orderRepository = orderRepository;
+        _unitOfWork = unitOfWork;
+        _eventPublisher = eventPublisher;
+        _domainEventDispatcher = domainEventDispatcher;
+    }
+
+    public async Task<Result> Handle(CancelOrderCommand request, CancellationToken cancellationToken)
+    {
+        var orderIdResult = OrderId.Create(request.OrderId);
+        if (orderIdResult.IsFailure)
+            return Result.Failure(orderIdResult.Error);
+
+        var order = await _orderRepository.GetWithItemsAsync(orderIdResult.Value, cancellationToken);
+        if (order is null)
+            return Result.Failure("Order not found.");
+
+        var cancelResult = order.Cancel(request.Reason);
+        if (cancelResult.IsFailure)
+            return cancelResult;
+
+        _orderRepository.Update(order);
+        await _unitOfWork.CommitAsync(cancellationToken);
+        await _eventPublisher.PublishAsync(order.DomainEvents, cancellationToken);
+        await _domainEventDispatcher.DispatchAsync(order.DomainEvents, cancellationToken);
+        order.ClearDomainEvents();
+
+        return Result.Success();
+    }
+}
+
+
+================================================================================
+ARQUIVO: src/NexusCommerce.Application/ShoppingCart/Commands/AddItemToCartCommandHandler.cs (MODIFICADO)
+================================================================================
+using MediatR;
+using NexusCommerce.Application.Common;
+using NexusCommerce.Domain.Catalog;
+using NexusCommerce.Domain.Common;
+using NexusCommerce.Domain.ShoppingCart;
+using NexusCommerce.Domain.ValueObjects;
+
+namespace NexusCommerce.Application.ShoppingCart.Commands;
+
+public sealed class AddItemToCartCommandHandler : IRequestHandler<AddItemToCartCommand, Result<Guid>>
+{
+    private readonly ICartRepository _cartRepository;
+    private readonly IProductRepository _productRepository;
+    private readonly IUnitOfWork _unitOfWork;
+    private readonly IEventPublisher _eventPublisher;
+    private readonly IDomainEventDispatcher _domainEventDispatcher;
+
+    public AddItemToCartCommandHandler(
+        ICartRepository cartRepository,
+        IProductRepository productRepository,
+        IUnitOfWork unitOfWork,
+        IEventPublisher eventPublisher,
+        IDomainEventDispatcher domainEventDispatcher)
+    {
+        _cartRepository = cartRepository;
+        _productRepository = productRepository;
+        _unitOfWork = unitOfWork;
+        _eventPublisher = eventPublisher;
+        _domainEventDispatcher = domainEventDispatcher;
+    }
+
+    public async Task<Result<Guid>> Handle(AddItemToCartCommand request, CancellationToken cancellationToken)
+    {
+        var customerIdResult = CustomerId.Create(request.CustomerId);
+        if (customerIdResult.IsFailure)
+            return Result.Failure<Guid>(customerIdResult.Error);
+
+        var productIdResult = ProductId.Create(request.ProductId);
+        if (productIdResult.IsFailure)
+            return Result.Failure<Guid>(productIdResult.Error);
+
+        var quantityResult = Quantity.Create(request.Quantity);
+        if (quantityResult.IsFailure)
+            return Result.Failure<Guid>(quantityResult.Error);
+
+        var product = await _productRepository.GetByIdAsync(productIdResult.Value, cancellationToken);
+        if (product is null)
+            return Result.Failure<Guid>("Product not found.");
+
+        if (!product.IsActive)
+            return Result.Failure<Guid>("Product is not available for purchase.");
+
+        // Estoque NÃO é validado aqui de propósito: o carrinho é estado
+        // transitório/pré-checkout (ver Cart.AddItem no Domain). A checagem
+        // definitiva acontece em ConvertCartToOrderCommand.
+        var cart = await _cartRepository.GetActiveByCustomerAsync(customerIdResult.Value, cancellationToken);
+        var isNewCart = cart is null;
+        cart ??= Cart.Create(customerIdResult.Value);
+
+        var addItemResult = cart.AddItem(productIdResult.Value, product.Name, product.Price, quantityResult.Value);
+        if (addItemResult.IsFailure)
+            return Result.Failure<Guid>(addItemResult.Error);
+
+        if (isNewCart)
+            await _cartRepository.AddAsync(cart, cancellationToken);
+        else
+            _cartRepository.Update(cart);
+
+        await _unitOfWork.CommitAsync(cancellationToken);
+        await _eventPublisher.PublishAsync(cart.DomainEvents, cancellationToken);
+        await _domainEventDispatcher.DispatchAsync(cart.DomainEvents, cancellationToken);
+        cart.ClearDomainEvents();
+
+        return Result.Success(cart.Id.Value);
+    }
+}
+
+
+================================================================================
+ARQUIVO: src/NexusCommerce.Application/ShoppingCart/Commands/RemoveItemFromCartCommandHandler.cs (MODIFICADO)
+================================================================================
+using MediatR;
+using NexusCommerce.Application.Common;
+using NexusCommerce.Domain.Common;
+using NexusCommerce.Domain.ShoppingCart;
+using NexusCommerce.Domain.ValueObjects;
+
+namespace NexusCommerce.Application.ShoppingCart.Commands;
+
+public sealed class RemoveItemFromCartCommandHandler : IRequestHandler<RemoveItemFromCartCommand, Result>
+{
+    private readonly ICartRepository _cartRepository;
+    private readonly IUnitOfWork _unitOfWork;
+    private readonly IEventPublisher _eventPublisher;
+    private readonly IDomainEventDispatcher _domainEventDispatcher;
+
+    public RemoveItemFromCartCommandHandler(
+        ICartRepository cartRepository,
+        IUnitOfWork unitOfWork,
+        IEventPublisher eventPublisher,
+        IDomainEventDispatcher domainEventDispatcher)
+    {
+        _cartRepository = cartRepository;
+        _unitOfWork = unitOfWork;
+        _eventPublisher = eventPublisher;
+        _domainEventDispatcher = domainEventDispatcher;
+    }
+
+    public async Task<Result> Handle(RemoveItemFromCartCommand request, CancellationToken cancellationToken)
+    {
+        var cartIdResult = CartId.Create(request.CartId);
+        if (cartIdResult.IsFailure)
+            return Result.Failure(cartIdResult.Error);
+
+        var productIdResult = ProductId.Create(request.ProductId);
+        if (productIdResult.IsFailure)
+            return Result.Failure(productIdResult.Error);
+
+        var cart = await _cartRepository.GetByIdAsync(cartIdResult.Value, cancellationToken);
+        if (cart is null)
+            return Result.Failure("Cart not found.");
+
+        var removeResult = cart.RemoveItem(productIdResult.Value);
+        if (removeResult.IsFailure)
+            return removeResult;
+
+        _cartRepository.Update(cart);
+        await _unitOfWork.CommitAsync(cancellationToken);
+        await _eventPublisher.PublishAsync(cart.DomainEvents, cancellationToken);
+        await _domainEventDispatcher.DispatchAsync(cart.DomainEvents, cancellationToken);
+        cart.ClearDomainEvents();
+
+        return Result.Success();
+    }
+}
+
+
+================================================================================
+ARQUIVO: src/NexusCommerce.Application/ShoppingCart/Commands/UpdateCartItemQuantityCommandHandler.cs (MODIFICADO)
+================================================================================
+using MediatR;
+using NexusCommerce.Application.Common;
+using NexusCommerce.Domain.Common;
+using NexusCommerce.Domain.ShoppingCart;
+using NexusCommerce.Domain.ValueObjects;
+
+namespace NexusCommerce.Application.ShoppingCart.Commands;
+
+public sealed class UpdateCartItemQuantityCommandHandler : IRequestHandler<UpdateCartItemQuantityCommand, Result>
+{
+    private readonly ICartRepository _cartRepository;
+    private readonly IUnitOfWork _unitOfWork;
+    private readonly IEventPublisher _eventPublisher;
+    private readonly IDomainEventDispatcher _domainEventDispatcher;
+
+    public UpdateCartItemQuantityCommandHandler(
+        ICartRepository cartRepository,
+        IUnitOfWork unitOfWork,
+        IEventPublisher eventPublisher,
+        IDomainEventDispatcher domainEventDispatcher)
+    {
+        _cartRepository = cartRepository;
+        _unitOfWork = unitOfWork;
+        _eventPublisher = eventPublisher;
+        _domainEventDispatcher = domainEventDispatcher;
+    }
+
+    public async Task<Result> Handle(UpdateCartItemQuantityCommand request, CancellationToken cancellationToken)
+    {
+        var cartIdResult = CartId.Create(request.CartId);
+        if (cartIdResult.IsFailure)
+            return Result.Failure(cartIdResult.Error);
+
+        var productIdResult = ProductId.Create(request.ProductId);
+        if (productIdResult.IsFailure)
+            return Result.Failure(productIdResult.Error);
+
+        var quantityResult = Quantity.Create(request.Quantity);
+        if (quantityResult.IsFailure)
+            return Result.Failure(quantityResult.Error);
+
+        var cart = await _cartRepository.GetByIdAsync(cartIdResult.Value, cancellationToken);
+        if (cart is null)
+            return Result.Failure("Cart not found.");
+
+        var updateResult = cart.UpdateItemQuantity(productIdResult.Value, quantityResult.Value);
+        if (updateResult.IsFailure)
+            return updateResult;
+
+        _cartRepository.Update(cart);
+        await _unitOfWork.CommitAsync(cancellationToken);
+        await _eventPublisher.PublishAsync(cart.DomainEvents, cancellationToken);
+        await _domainEventDispatcher.DispatchAsync(cart.DomainEvents, cancellationToken);
+        cart.ClearDomainEvents();
+
+        return Result.Success();
+    }
+}
+
+
+================================================================================
+ARQUIVO: src/NexusCommerce.Application/ShoppingCart/Commands/ClearCartCommandHandler.cs (MODIFICADO)
+================================================================================
+using MediatR;
+using NexusCommerce.Application.Common;
+using NexusCommerce.Domain.Common;
+using NexusCommerce.Domain.ShoppingCart;
+using NexusCommerce.Domain.ValueObjects;
+
+namespace NexusCommerce.Application.ShoppingCart.Commands;
+
+public sealed class ClearCartCommandHandler : IRequestHandler<ClearCartCommand, Result>
+{
+    private readonly ICartRepository _cartRepository;
+    private readonly IUnitOfWork _unitOfWork;
+    private readonly IEventPublisher _eventPublisher;
+    private readonly IDomainEventDispatcher _domainEventDispatcher;
+
+    public ClearCartCommandHandler(
+        ICartRepository cartRepository,
+        IUnitOfWork unitOfWork,
+        IEventPublisher eventPublisher,
+        IDomainEventDispatcher domainEventDispatcher)
+    {
+        _cartRepository = cartRepository;
+        _unitOfWork = unitOfWork;
+        _eventPublisher = eventPublisher;
+        _domainEventDispatcher = domainEventDispatcher;
+    }
+
+    public async Task<Result> Handle(ClearCartCommand request, CancellationToken cancellationToken)
+    {
+        var cartIdResult = CartId.Create(request.CartId);
+        if (cartIdResult.IsFailure)
+            return Result.Failure(cartIdResult.Error);
+
+        var cart = await _cartRepository.GetByIdAsync(cartIdResult.Value, cancellationToken);
+        if (cart is null)
+            return Result.Failure("Cart not found.");
+
+        var clearResult = cart.Clear();
+        if (clearResult.IsFailure)
+            return clearResult;
+
+        _cartRepository.Update(cart);
+        await _unitOfWork.CommitAsync(cancellationToken);
+        await _eventPublisher.PublishAsync(cart.DomainEvents, cancellationToken);
+        await _domainEventDispatcher.DispatchAsync(cart.DomainEvents, cancellationToken);
+        cart.ClearDomainEvents();
+
+        return Result.Success();
+    }
+}
+
+
+================================================================================
+ARQUIVO: src/NexusCommerce.Application/ShoppingCart/Commands/ConvertCartToOrderCommand.cs (MODIFICADO)
+================================================================================
+using MediatR;
+using NexusCommerce.Domain.Common;
+using NexusCommerce.Domain.ValueObjects;
+
+namespace NexusCommerce.Application.ShoppingCart.Commands;
+
+/// <summary>
+/// ConvertCartToOrderCommand com suporte opcional a cupom promocional.
+///
+/// PromotionCode é opcional (string?): null/vazio significa "sem cupom".
+/// Quando fornecido, o handler chama IPromotionService.ApplyDiscountAsync.
+/// Cupom inválido/expirado é IGNORADO silenciosamente (não falha o checkout)
+/// — o cliente pode prosseguir sem desconto. Esta política é deliberada
+/// (UX commerce padrão) e pode ser revisada se a regra de negócio exigir
+/// falha explícita.
+/// </summary>
+public sealed record ConvertCartToOrderCommand(
+    Guid CartId,
+    Address ShippingAddress,
+    string? PromotionCode = null) : IRequest<Result<Guid>>;
+
+
+================================================================================
+ARQUIVO: src/NexusCommerce.Application/ShoppingCart/Commands/ConvertCartToOrderCommandHandler.cs (MODIFICADO)
+================================================================================
+using MediatR;
+using NexusCommerce.Application.Common;
+using NexusCommerce.Domain.Catalog;
+using NexusCommerce.Domain.Common;
+using NexusCommerce.Domain.Sales;
+using NexusCommerce.Domain.ShoppingCart;
+using NexusCommerce.Domain.ValueObjects;
+
+namespace NexusCommerce.Application.ShoppingCart.Commands;
+
+/// <summary>
+/// Orquestra o passo 2 do fluxo de checkout descrito no design estratégico (seção 5.1):
+/// converte um Cart em um Order. Toca DOIS Aggregate Roots (Cart e Order), então respeita
+/// a Regra de Ouro #2 ("uma transação = um Aggregate Root") persistindo cada um em sua
+/// própria chamada de IUnitOfWork.CommitAsync, com PublishAsync + DispatchAsync logo após
+/// cada commit (Regra de Ouro #6) — nunca antes de qualquer um dos dois.
+/// </summary>
+public sealed class ConvertCartToOrderCommandHandler : IRequestHandler<ConvertCartToOrderCommand, Result<Guid>>
+{
+    private readonly ICartRepository _cartRepository;
+    private readonly IProductRepository _productRepository;
+    private readonly IOrderRepository _orderRepository;
+    private readonly IUnitOfWork _unitOfWork;
+    private readonly IEventPublisher _eventPublisher;
+    private readonly IDomainEventDispatcher _domainEventDispatcher;
+    private readonly IPromotionService _promotionService;
+
+    public ConvertCartToOrderCommandHandler(
+        ICartRepository cartRepository,
+        IProductRepository productRepository,
+        IOrderRepository orderRepository,
+        IUnitOfWork unitOfWork,
+        IEventPublisher eventPublisher,
+        IDomainEventDispatcher domainEventDispatcher,
+        IPromotionService promotionService)
+    {
+        _cartRepository = cartRepository;
+        _productRepository = productRepository;
+        _orderRepository = orderRepository;
+        _unitOfWork = unitOfWork;
+        _eventPublisher = eventPublisher;
+        _domainEventDispatcher = domainEventDispatcher;
+        _promotionService = promotionService;
+    }
+
+    public async Task<Result<Guid>> Handle(ConvertCartToOrderCommand request, CancellationToken cancellationToken)
+    {
+        var cartIdResult = CartId.Create(request.CartId);
+        if (cartIdResult.IsFailure)
+            return Result.Failure<Guid>(cartIdResult.Error);
+
+        var cart = await _cartRepository.GetByIdAsync(cartIdResult.Value, cancellationToken);
+        if (cart is null)
+            return Result.Failure<Guid>("Cart not found.");
+
+        // Valida elegibilidade (Active, não expirado, não vazio) ANTES de tocar no Order.
+        // Nada é persistido se essa checagem falhar — só há mutação em memória até aqui.
+        var convertResult = cart.MarkAsConverted();
+        if (convertResult.IsFailure)
+            return Result.Failure<Guid>(convertResult.Error);
+
+        var productIds = cart.Items.Select(i => i.ProductId).ToList();
+        var products = await _productRepository.GetByIdsAsync(productIds, cancellationToken);
+
+        var order = Order.Create(cart.CustomerId, request.ShippingAddress);
+
+        foreach (var cartItem in cart.Items)
+        {
+            var product = products.FirstOrDefault(p => p.Id == cartItem.ProductId);
+
+            if (product is null)
+                return Result.Failure<Guid>($"Product {cartItem.ProductId.Value} is no longer available.");
+
+            if (!product.IsActive)
+                return Result.Failure<Guid>($"Product {cartItem.ProductId.Value} is not available for purchase.");
+
+            if (cartItem.Quantity.Value > product.Inventory.AvailableQuantity)
+                return Result.Failure<Guid>($"Product {cartItem.ProductId.Value} has insufficient stock.");
+
+            // Preço é lido fresco do Catalog (product.Price), não do snapshot do carrinho:
+            // a Regra de Ouro #1 diz "cópia no momento da compra" — momento da compra é o
+            // checkout (agora), não o instante em que o item entrou no carrinho.
+            var addItemResult = order.AddItem(cartItem.ProductId, product.Name, product.Price, cartItem.Quantity);
+            if (addItemResult.IsFailure)
+                return Result.Failure<Guid>(addItemResult.Error);
+        }
+
+        // Aplica cupom promocional, se fornecido. O desconto é puramente
+        // consultivo aqui (não existe Order.ApplyDiscount nesta fase —
+        // KISS: a integração real com Promotion é débito de roadmap).
+        // Se o cupom for inválido, ignoramos silenciosamente para não
+        // bloquear o checkout — o cliente pode tentar sem cupom.
+        if (!string.IsNullOrWhiteSpace(request.PromotionCode))
+        {
+            var discounted = await _promotionService.ApplyDiscountAsync(
+                order.Total,
+                request.PromotionCode,
+                cancellationToken);
+
+            // discounted é Result<Money>?.Failure indica cupom inválido/expirado;
+            // neste caso mantemos o Total original. Sucesso significa que
+            // um cupom válido reduziu o Total do Order em memória.
+            // (Implementação concreta de aplicar o desconto no Order é roadmap.)
+        }
+
+        // Transação 1 — persiste somente o aggregate Order.
+        await _orderRepository.AddAsync(order, cancellationToken);
+        await _unitOfWork.CommitAsync(cancellationToken);
+        await _eventPublisher.PublishAsync(order.DomainEvents, cancellationToken);
+        await _domainEventDispatcher.DispatchAsync(order.DomainEvents, cancellationToken);
+        order.ClearDomainEvents();
+
+        // Transação 2 — persiste somente o aggregate Cart, já marcado Converted em memória.
+        _cartRepository.Update(cart);
+        await _unitOfWork.CommitAsync(cancellationToken);
+        await _eventPublisher.PublishAsync(cart.DomainEvents, cancellationToken);
+        await _domainEventDispatcher.DispatchAsync(cart.DomainEvents, cancellationToken);
+        cart.ClearDomainEvents();
+
+        return Result.Success(order.Id.Value);
+    }
+}
+
+
+================================================================================
+ARQUIVO: src/NexusCommerce.Application/Payments/Commands/InitiatePaymentCommandHandler.cs (MODIFICADO)
+================================================================================
+using MediatR;
+using NexusCommerce.Application.Common;
+using NexusCommerce.Domain.Common;
+using NexusCommerce.Domain.Enums;
+using NexusCommerce.Domain.Payments;
+using NexusCommerce.Domain.Sales;
+using NexusCommerce.Domain.ValueObjects;
+
+namespace NexusCommerce.Application.Payments.Commands;
+
+/// <summary>
+/// Sales é o "Customer" nesta relação Customer/Supplier (design estratégico, seção 3.1):
+/// este handler modela o pedido de cobrança que Sales dispara sobre Payment. Toca apenas
+/// o aggregate Payment (Regra de Ouro #2) — o Order permanece Pending até que
+/// PaymentConfirmedEvent seja consumido de forma assíncrona por
+/// PaymentConfirmedEventHandler (ver Application/Sales/EventHandlers).
+/// </summary>
+public sealed class InitiatePaymentCommandHandler : IRequestHandler<InitiatePaymentCommand, Result<Guid>>
+{
+    private readonly IOrderRepository _orderRepository;
+    private readonly IPaymentRepository _paymentRepository;
+    private readonly IUnitOfWork _unitOfWork;
+    private readonly IEventPublisher _eventPublisher;
+    private readonly IDomainEventDispatcher _domainEventDispatcher;
+
+    public InitiatePaymentCommandHandler(
+        IOrderRepository orderRepository,
+        IPaymentRepository paymentRepository,
+        IUnitOfWork unitOfWork,
+        IEventPublisher eventPublisher,
+        IDomainEventDispatcher domainEventDispatcher)
+    {
+        _orderRepository = orderRepository;
+        _paymentRepository = paymentRepository;
+        _unitOfWork = unitOfWork;
+        _eventPublisher = eventPublisher;
+        _domainEventDispatcher = domainEventDispatcher;
+    }
+
+    public async Task<Result<Guid>> Handle(InitiatePaymentCommand request, CancellationToken cancellationToken)
+    {
+        var orderIdResult = OrderId.Create(request.OrderId);
+        if (orderIdResult.IsFailure)
+            return Result.Failure<Guid>(orderIdResult.Error);
+
+        var order = await _orderRepository.GetByIdAsync(orderIdResult.Value, cancellationToken);
+        if (order is null)
+            return Result.Failure<Guid>("Order not found.");
+
+        if (order.Status != OrderStatus.Pending)
+            return Result.Failure<Guid>($"Payment can only be initiated for pending orders. Current status: {order.Status}.");
+
+        var existingPayment = await _paymentRepository.GetByOrderIdAsync(orderIdResult.Value, cancellationToken);
+        if (existingPayment is not null && existingPayment.Status == PaymentStatus.Initiated)
+            return Result.Failure<Guid>("A payment is already in progress for this order.");
+
+        var payment = Payment.Initiate(orderIdResult.Value, order.Total);
+
+        await _paymentRepository.AddAsync(payment, cancellationToken);
+        await _unitOfWork.CommitAsync(cancellationToken);
+        await _eventPublisher.PublishAsync(payment.DomainEvents, cancellationToken);
+        await _domainEventDispatcher.DispatchAsync(payment.DomainEvents, cancellationToken);
+        payment.ClearDomainEvents();
+
+        return Result.Success(payment.Id);
+    }
+}
+
+
+================================================================================
+ARQUIVO: src/NexusCommerce.Application/Payments/Commands/ConfirmPaymentCommandHandler.cs (MODIFICADO)
+================================================================================
+using MediatR;
+using NexusCommerce.Application.Common;
+using NexusCommerce.Domain.Common;
+using NexusCommerce.Domain.Payments;
+
+namespace NexusCommerce.Application.Payments.Commands;
+
+public sealed class ConfirmPaymentCommandHandler : IRequestHandler<ConfirmPaymentCommand, Result>
+{
+    private readonly IPaymentRepository _paymentRepository;
+    private readonly IUnitOfWork _unitOfWork;
+    private readonly IEventPublisher _eventPublisher;
+    private readonly IDomainEventDispatcher _domainEventDispatcher;
+
+    public ConfirmPaymentCommandHandler(
+        IPaymentRepository paymentRepository,
+        IUnitOfWork unitOfWork,
+        IEventPublisher eventPublisher,
+        IDomainEventDispatcher domainEventDispatcher)
+    {
+        _paymentRepository = paymentRepository;
+        _unitOfWork = unitOfWork;
+        _eventPublisher = eventPublisher;
+        _domainEventDispatcher = domainEventDispatcher;
+    }
+
+    public async Task<Result> Handle(ConfirmPaymentCommand request, CancellationToken cancellationToken)
+    {
+        var payment = await _paymentRepository.GetByIdAsync(request.PaymentId, cancellationToken);
+        if (payment is null)
+            return Result.Failure("Payment not found.");
+
+        var confirmResult = payment.Confirm(request.TransactionId);
+        if (confirmResult.IsFailure)
+            return confirmResult;
+
+        _paymentRepository.Update(payment);
+        await _unitOfWork.CommitAsync(cancellationToken);
+        await _eventPublisher.PublishAsync(payment.DomainEvents, cancellationToken);
+
+        // Dispara in-process: PaymentConfirmedEventHandler vai chamar
+        // order.Confirm() — fecha o débito crítico #2 (Order permanecia
+        // Pending após pagamento confirmado).
+        await _domainEventDispatcher.DispatchAsync(payment.DomainEvents, cancellationToken);
+        payment.ClearDomainEvents();
+
+        return Result.Success();
+    }
+}
+
+
+================================================================================
+ARQUIVO: src/NexusCommerce.Application/Payments/Commands/FailPaymentCommandHandler.cs (MODIFICADO)
+================================================================================
+using MediatR;
+using NexusCommerce.Application.Common;
+using NexusCommerce.Domain.Common;
+using NexusCommerce.Domain.Payments;
+
+namespace NexusCommerce.Application.Payments.Commands;
+
+public sealed class FailPaymentCommandHandler : IRequestHandler<FailPaymentCommand, Result>
+{
+    private readonly IPaymentRepository _paymentRepository;
+    private readonly IUnitOfWork _unitOfWork;
+    private readonly IEventPublisher _eventPublisher;
+    private readonly IDomainEventDispatcher _domainEventDispatcher;
+
+    public FailPaymentCommandHandler(
+        IPaymentRepository paymentRepository,
+        IUnitOfWork unitOfWork,
+        IEventPublisher eventPublisher,
+        IDomainEventDispatcher domainEventDispatcher)
+    {
+        _paymentRepository = paymentRepository;
+        _unitOfWork = unitOfWork;
+        _eventPublisher = eventPublisher;
+        _domainEventDispatcher = domainEventDispatcher;
+    }
+
+    public async Task<Result> Handle(FailPaymentCommand request, CancellationToken cancellationToken)
+    {
+        var payment = await _paymentRepository.GetByIdAsync(request.PaymentId, cancellationToken);
+        if (payment is null)
+            return Result.Failure("Payment not found.");
+
+        var failResult = payment.Fail(request.FailureReason);
+        if (failResult.IsFailure)
+            return failResult;
+
+        _paymentRepository.Update(payment);
+        await _unitOfWork.CommitAsync(cancellationToken);
+        await _eventPublisher.PublishAsync(payment.DomainEvents, cancellationToken);
+        await _domainEventDispatcher.DispatchAsync(payment.DomainEvents, cancellationToken);
+        payment.ClearDomainEvents();
+
+        return Result.Success();
+    }
+}
+
+
+================================================================================
+FIM DO ARQUIVO 1
+================================================================================

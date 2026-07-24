@@ -1,4 +1,4 @@
-﻿namespace NexusCommerce.Domain.Tests;
+﻿namespace NexusCommerce.Application.Tests;
 
 public class UnitTest1
 {

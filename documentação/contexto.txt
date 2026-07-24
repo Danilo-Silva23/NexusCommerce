@@ -1,0 +1,69 @@
+Aqui está o documento oficial de contexto do **NexusCommerce**. Este é o seu "mapa do tesouro" para futuras manutenções, onboarding de novas IAs no projeto, ou até mesmo para você revisar daqui a alguns meses sem se perder.
+
+Guarde este descritivo. Ele resume a essência, as decisões arquiteturais e o padrão de qualidade que estabelecemos.
+
+---
+
+# 📖 Documento de Contexto Técnico: NexusCommerce API
+
+## 1. Visão Geral do Projeto
+O **NexusCommerce** é uma API de e-commerce de alta performance com propósito pedagógico. Ele foi desenhado para simular um ambiente corporativo de alto nível, fugindo do tradicional CRUD (Create, Read, Update, Delete) e aplicando padrões arquiteturais de nível Sênior/Especialista para resolver problemas de escalabilidade, resiliência e complexidade de domínio.
+
+## 2. Metodologias e Padrões Arquiteturais
+A fundação do projeto é construída sobre quatro grandes pilares:
+
+* **Clean Architecture:** O sistema é rigorosamente dividido em camadas para garantir que o núcleo da aplicação não dependa de frameworks externos.
+* **Domain-Driven Design (DDD):** O foco principal do sistema. O modelo de domínio é "Rico" (encapsula regras e comportamentos) e protege suas próprias invariantes.
+* **CQRS (Command Query Responsibility Segregation):** Separação estrita entre os fluxos de escrita (Commands) e os fluxos de leitura (Queries).
+* **Event-Driven Architecture (EDA):** Comunicação entre contextos e serviços feita de forma assíncrona através de *Domain Events* e mensageria, garantindo baixo acoplamento.
+
+### 📐 Princípios de Engenharia
+* **SOLID:** Para garantir interfaces segregadas, injeção de dependência e responsabilidade única.
+* **DRY (Don't Repeat Yourself):** Reuso inteligente através de abstrações (ex: *Result Pattern*, classes base para eventos).
+* **KISS (Keep It Simple, Stupid):** Prevenir sobre-engenharia. Usar os recursos mais modernos da linguagem para escrever menos código e ser mais expressivo.
+
+---
+
+## 3. Tech Stack Completa
+
+| Categoria | Tecnologia / Padrão | Finalidade |
+| :--- | :--- | :--- |
+| **Linguagem Base** | C# (.NET 8/9) | Ecossistema moderno, utilizando *Primary Constructors* e *Records*. |
+| **Persistência (Write)** | PostgreSQL + EF Core | Banco relacional garantindo transações ACID para os *Commands* e consistência do Domínio. |
+| **Persistência (Read)** | MongoDB | Banco NoSQL altamente performático armazenando *Projections* (dados desnormalizados) para as *Queries*. |
+| **Mensageria** | AWS SQS / SNS | Filas e Tópicos para publicação e consumo de eventos assíncronos. |
+| **Mediação** | MediatR | Implementação do padrão Mediator para orquestrar os *Handlers* na camada de Application. |
+| **Tratamento de Erros** | Result Pattern | Evita o uso de *Exceptions* para controle de fluxo de negócio; centraliza sucessos e falhas (*Domain Errors*). |
+
+---
+
+## 4. Decisões Arquiteturais Críticas (Para Memória Futura)
+
+Para manter a integridade do projeto nas próximas atualizações, respeite estas regras inegociáveis que definimos:
+
+1. **Separação de Agregados:** **Pedido (Order)** e **Produto (Product)** são *Aggregate Roots* independentes. Um Pedido **nunca** carrega o objeto Produto inteiro; ele armazena apenas o `ProductId`. Isso previne bloqueios de banco de dados e acoplamento extremo.
+2. **Value Objects como Records:** Objetos sem identidade (como `Money` e `Address`) são implementados como `sealed records`. Eles garantem imutabilidade, igualdade estrutural e validação no momento da criação (*Factory Methods*).
+3. **Domínio Protegido:** Nenhuma entidade possui `setters` públicos. Todo estado é alterado por métodos de negócio que expressam intenção (ex: `ConfirmOrder()`, `ApplyDiscount()`).
+4. **Zero Alucinações de Sintaxe:** O código deve sempre refletir as capacidades do C# 12/13. Construtores verbosos antigos são considerados débito técnico imediato.
+
+---
+
+## 5. Estrutura de Camadas (Clean Architecture)
+
+A Solution está estruturada da seguinte forma:
+
+* **1. `NexusCommerce.Domain` (Core):** Não possui dependências externas. Contém *Entities*, *Aggregate Roots*, *Value Objects*, *Domain Events* e *Interfaces* de repositórios.
+* **2. `NexusCommerce.Application`:** Orquestra os fluxos de uso. Contém os *Commands/Queries*, *Handlers* (MediatR), *DTOs* e mapeamentos.
+* **3. `NexusCommerce.Infrastructure`:** Fala com o mundo externo. Contém os *DbContexts* do EF Core, configurações do MongoDB, integração com a AWS (SQS) e implementações dos Repositórios.
+* **4. `NexusCommerce.API`:** O ponto de entrada. Contém as Minimal APIs ou Controllers, configuração de injeção de dependência (IoC) e middlewares (ex: tratamento global de exceções).
+
+---
+
+## 6. Guia de Manutenção e Documentação Contínua
+
+Para não perder o controle do projeto, instituímos o uso da **"📌 MEMÓRIA DE IMPLEMENTAÇÃO"**. Ao finalizar qualquer módulo complexo ou Task, o descritivo gerado deve conter:
+
+* **Métodos Implementados:** Resumo da lógica crítica do negócio.
+* **Decisões Técnicas:** O "porquê" de ter escolhido uma biblioteca ou abordagem (ex: "Usamos `readonly struct` por motivo de performance").
+* **Pontos de Atenção/Bugs Futuros:** Casos extremos, limites de precisão em cálculos financeiros ou possíveis problemas de concorrência.
+* **Débito Técnico:** Funcionalidades que foram propositalmente simplificadas pelo princípio KISS e que precisarão ser escaladas no futuro.

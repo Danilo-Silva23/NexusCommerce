@@ -47,6 +47,8 @@ public sealed class Order : AggregateRoot<OrderId>
             var increaseResult = existingItem.IncreaseQuantity(quantity);
             if (increaseResult.IsFailure)
                 return increaseResult;
+
+            AddDomainEvent(new OrderItemQuantityUpdatedEvent(Id, productId, existingItem.Quantity));
         }
         else
         {
@@ -69,6 +71,34 @@ public sealed class Order : AggregateRoot<OrderId>
             : _items.Aggregate(
                 MoneyFactory.Create(0m, _items[0].UnitPrice.Currency).Value,
                 (accumulated, item) => accumulated + item.Subtotal);
+    }
+
+    /// <summary>
+    /// Sobrescreve o Total com um valor já descontado (ex: cupom de Pricing).
+    /// Fecha o Débito #4 — antes disso não existia forma de um desconto
+    /// calculado no Application layer chegar a afetar Order.Total.
+    ///
+    /// Regras:
+    /// - Só em pedidos Pending (mesma janela de mutabilidade de AddItem).
+    /// - Moeda do desconto deve bater com a moeda atual do Total.
+    /// - O novo total nunca pode ser MAIOR que o total original — um "desconto"
+    ///   que aumenta o preço é um bug do caller, não uma regra de negócio válida.
+    /// </summary>
+    public Result ApplyDiscount(Money discountedTotal)
+    {
+        if (Status != OrderStatus.Pending)
+            return Result.Failure("Discount can only be applied to pending orders.");
+
+        if (discountedTotal.Currency != Total.Currency)
+            return Result.Failure("Discount currency does not match the order currency.");
+
+        if (discountedTotal.Amount > Total.Amount)
+            return Result.Failure("Discounted total cannot be greater than the original total.");
+
+        Total = discountedTotal;
+        AddDomainEvent(new OrderDiscountAppliedEvent(Id, Total));
+
+        return Result.Success();
     }
 
     public Result Confirm()

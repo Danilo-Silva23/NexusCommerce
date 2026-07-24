@@ -1,0 +1,528 @@
+================================================================================
+NEXUSCOMMERCE — DÉBITOS, PONTOS DE ATENÇÃO E GUIA PARA PRÓXIMA CONVERSA
+Rodada: 2026-07-21
+================================================================================
+
+LEIA ESTE ARQUIVO PRIMEIRO em uma próxima conversa com o Claude. Ele contém:
+  1. Contexto de arquitetura
+  2. Status atual do projeto
+  3. Débitos técnicos remanescentes
+  4. Pontos de atenção / cuidados
+  5. Tarefas pendentes (próximas rodadas)
+  6. Como retomar o trabalho
+  7. Convenções e regras críticas
+  8. Verificação atual (build/testes)
+
+
+================================================================================
+1. CONTEXTO DE ARQUITETURA
+================================================================================
+
+Stack:
+  - .NET 10 / C# 12 (sealed records, primary constructors, implicit usings)
+  - MediatR 12.4.1 — apenas para Commands/Queries na API (NÃO para Domain Events)
+  - xUnit + FluentAssertions 8.10.0 + Microsoft.NET.Test.Sdk 17.14.1
+  - Microsoft.Extensions.Logging.Abstractions 9.0.0
+
+Camadas (Clean Architecture, dependências fluem para dentro):
+  NexusCommerce.Domain         ← entidades, value objects, domain events, enums
+        ↑
+  NexusCommerce.Application   ← Commands/Queries/Handlers (MediatR) + EventHandlers
+        ↑
+  NexusCommerce.Infrastructure ← EF Core, repositórios, SNS/SQS, dispatcher
+        ↑
+  NexusCommerce.API            ← (template, ainda com WeatherForecast)
+
+Bounded Contexts (design estratégico, seção 3.1):
+  - Sales           → núcleo do e-commerce
+  - ShoppingCart    → pré-checkout
+  - Pricing         → cupons (porta IPromotionService; stub in-process)
+  - Catalog         → produtos
+  - Shipping        → frete (não implementado)
+  - Payments        → PSP stub (Suporte)
+
+
+================================================================================
+2. STATUS ATUAL DO PROJETO
+================================================================================
+
+CONCLUÍDO nesta rodada (2026-07-21):
+  ✅ Cleanup de 4 arquivos template (Class1.cs, UnitTest1.cs)
+  ✅ Pacote Microsoft.Extensions.Logging.Abstractions 9.0.0 em Application+Infrastructure
+  ✅ Adicionados OrderItemQuantityUpdatedEvent e CartItemQuantityUpdatedEvent
+  ✅ Order.AddItem / Cart.AddItem separam "item novo" de "item existente"
+  ✅ Dispatcher in-process SEM MediatR (IDomainEventDispatcher + IDomainEventHandler<T>)
+  ✅ OrderCreatedEventHandler reserva estoque (fecha débito #1)
+  ✅ PaymentConfirmedEventHandler chama order.Confirm() (fecha débito #2)
+  ✅ IPromotionService + StubPromotionService
+  ✅ ConvertCartToOrderCommand aceita PromotionCode opcional
+  ✅ 11 Command Handlers refatorados com convenção Commit→Publish→Dispatch→Clear
+
+STATUS DO BUILD:
+  - dotnet build NexusCommerce.slnx → 0 erros, 0 avisos
+  - dotnet test NexusCommerce.Domain.Tests → 109/109 aprovados, 0 falhas, 0 ignorados
+
+NÃO CONCLUÍDO / débitos conhecidos — ver seção 3.
+
+
+================================================================================
+3. DÉBITOS TÉCNICOS REMANESCENTES
+================================================================================
+
+────────────────────────────────────────────────────────────────────
+3.1 DÉBITO CRÍTICO #3 — Race window no ConvertCartToOrder
+────────────────────────────────────────────────────────────────────
+PROBLEMA:
+  ConvertCartToOrderCommandHandler faz:
+    1. Checagem de estoque (product.Inventory.AvailableQuantity)
+    2. Criação do Order em memória
+    3. Commit do Order → OrderCreatedEvent → OrderCreatedEventHandler reserva
+  Entre o passo 1 e o passo 3, outro customer pode consumir o estoque e o
+  Order fica com itens que falham reserva no handler. O handler apenas
+  LOGA e segue, deixando o Order num estado inconsistente.
+
+SOLUÇÃO (ROADMAP):
+  Implementar Outbox Pattern:
+    - Salvar a intenção de criar Order + reserva de estoque em uma tabela
+      outbox na mesma transação atômica
+    - Worker processa a outbox, faz as reservas e marca como processado
+  Em paralelo, Idempotência no OrderCreatedEventHandler
+  (chave: OrderId + ProductId + tentativa).
+
+ESTADO: Conhecido, aceito para a fase atual do projeto. Documentado no
+        header do OrderCreatedEventHandler.
+
+────────────────────────────────────────────────────────────────────
+3.2 DÉBITO #4 — Order.Total não é sobrescrito por cupom promocional
+────────────────────────────────────────────────────────────────────
+PROBLEMA:
+  ConvertCartToOrderCommandHandler chama IPromotionService.ApplyDiscountAsync
+  com o order.Total, recebe o Money com desconto (em caso de cupom válido),
+  mas NÃO sobrescreve order.Total com o resultado. O desconto é calculado
+  e descartado silenciosamente. KISS para a fase atual.
+
+SOLUÇÕES POSSÍVEIS (ROADMAP):
+  a) Adicionar método Order.ApplyDiscount(Money discountedTotal) que:
+       - Valida discountedTotal < Total atual
+       - Substitui o Total
+       - Dispara OrderDiscountAppliedEvent
+  b) Ou refatorar o handler para aplicar o desconto ANTES de finalizar
+     a adição dos itens (não há "antes" na arquitetura atual — Total
+     é calculado após cada AddItem).
+
+ESTADO: Conhecido, aceito. Documentado no header do StubPromotionService
+        e do ConvertCartToOrderCommandHandler.
+
+────────────────────────────────────────────────────────────────────
+3.3 DÉBITO #5 — Infrastructure vazia
+────────────────────────────────────────────────────────────────────
+O QUE FALTA:
+  - AppDbContext (EF Core) com DbSet<> para cada agregado
+  - Configurações Fluent API (OrderConfiguration, CartConfiguration, etc.)
+  - Implementações de repositórios (OrderRepository, CartRepository, etc.)
+  - UnitOfWork com EF Core
+  - Implementação de IEventPublisher (SNS/SQS, com outbox se possível)
+  - Implementação de IDateTimeProvider (para tornar testes determinísticos)
+  - Middleware/API: Result<T> → HTTP status code mapper
+
+DEPENDÊNCIAS PARA ADICIONAR (quando começar):
+  - Microsoft.EntityFrameworkCore
+  - Microsoft.EntityFrameworkCore.Design
+  - Npgsql.EntityFrameworkCore.PostgreSQL (ou outro provider)
+  - AWSSDK.SimpleNotificationService + AWSSDK.SQS (se SNS/SQS for o transporte)
+  - FluentMigrator (opcional, para versionamento de schema)
+
+ESTADO: Conhecido, escopo definido. Não iniciado.
+
+────────────────────────────────────────────────────────────────────
+3.4 DÉBITO #6 — API é template
+────────────────────────────────────────────────────────────────────
+O QUE FALTA:
+  - Substituir Program.cs (atualmente WeatherForecast) por Minimal API real
+  - Registrar MediatR (AddMediatR(typeof(SomeCommand).Assembly))
+  - Registrar Handlers no DI (AddScoped<IRequestHandler<...>, ...>)
+  - Registrar repositórios (AddScoped<IOrderRepository, OrderRepository>)
+  - Registrar UoW, EventPublisher, DomainEventDispatcher
+  - Registrar PromotionService
+  - Middleware para traduzir Result.Failure em ProblemDetails
+  - Endpoint examples (POST /orders, POST /carts, etc.)
+  - Health checks, logging estruturado, OpenTelemetry
+
+ESTADO: Conhecido. Maior lacuna do projeto após esta rodada.
+
+────────────────────────────────────────────────────────────────────
+3.5 DÉBITO #7 — Application incompleta para outros BCs
+────────────────────────────────────────────────────────────────────
+O QUE FALTA:
+  - BC Customers: Commands/Queries (Register, UpdateProfile, GetById, etc.)
+  - BC Catalog: Commands/Queries (CreateProduct, UpdatePrice, ListActive, etc.)
+  - BC Pricing: Commands/Queries (CreatePromotion, UpdatePromotion, etc.)
+                    — já tem IPromotionService mas a gestão CRUD do agregado
+                    Promotion não está exposta.
+  - BC Shipping: NADA foi feito. ValueObjects, agregados, Commands/Queries
+                nem começaram.
+
+ESTADO: Conhecido, não iniciado.
+
+────────────────────────────────────────────────────────────────────
+3.6 DÉBITO #8 — Sem testes de Application
+────────────────────────────────────────────────────────────────────
+SITUAÇÃO ATUAL:
+  - 109 testes de DOMAIN (todos passando)
+  - 0 testes de APPLICATION (CommandHandlers, EventHandlers, Dispatcher)
+
+O QUE FALTA:
+  - Testes unitários para cada CommandHandler com mocks de repositórios
+  - Testes para OrderCreatedEventHandler (mock IOrderRepository.GetWithItemsAsync)
+  - Testes para PaymentConfirmedEventHandler
+  - Testes para InMemoryDomainEventDispatcher
+  - Testes para StubPromotionService
+  - Padrão sugerido: xUnit + Moq + FluentAssertions (mesmo stack dos testes
+    de domínio, mais um PackageReference Moq)
+
+ESTADO: Conhecido, não iniciado.
+
+────────────────────────────────────────────────────────────────────
+3.7 INCONSISTÊNCIA CONHECIDA — Cart.RefreshPriceSnapshot é silencioso
+────────────────────────────────────────────────────────────────────
+PROBLEMA:
+  Cart.RefreshPriceSnapshot atualiza o preço do item sem emitir Domain Event.
+  É um efeito "interno" mas representa mudança de fato de negócio (preço mudou).
+
+DECISÃO PENDENTE:
+  - Adicionar CartItemPriceRefreshedEvent?
+  - Manter silencioso (KISS)?
+
+ESTADO: Documentar a decisão com o PO. Padrão atual: silencioso.
+
+────────────────────────────────────────────────────────────────────
+3.8 INCONSISTÊNCIA — Dispatcher não é idempotente
+────────────────────────────────────────────────────────────────────
+PROBLEMA:
+  InMemoryDomainEventDispatcher resolve e roda handlers uma única vez. Se
+  o handler falhar após o CommitAsync (e propagar exceção), a transação
+  JÁ FOI COMITADA. O Order fica num estado intermediário. Em um retry,
+  os mesmos handlers rodam de novo e podem duplicar efeitos colaterais
+  (ex: enviar email duas vezes).
+
+SOLUÇÃO (ROADMAP):
+  - Tabela de "processed events" no banco, com chave (EventId, HandlerName)
+  - Handlers checam a tabela antes de rodar
+  - Ou usar outbox pattern com deduplicação por EventId
+
+ESTADO: Conhecido, aceito para a fase atual. Trade-off documentado
+        no header do IDomainEventDispatcher.
+
+
+================================================================================
+4. PONTOS DE ATENÇÃO / CUIDADOS
+================================================================================
+
+4.1 NUNCA disparar Domain Event a partir de Infrastructure. Eventos de
+    domínio são publicados APENAS pelos agregados.
+
+4.2 NUNCA chamar CommitAsync antes de coletar todos os domain events do
+    agregado. Após o Commit, novos eventos disparados ficam sem Publish
+    e sem Dispatch. (Tecnicamente o Domain os mantém, mas o handler já
+    passou do ponto de coletá-los — eles só serão publicados no próximo
+    commit do mesmo agregado.)
+
+4.3 SEMPRE seguir a convenção:
+      CommitAsync  →  PublishAsync  →  DispatchAsync  →  ClearDomainEvents
+    Em TODOS os command handlers. Mudar a ordem quebra a consistência
+    eventual e o fluxo de observabilidade.
+
+4.4 SEMPRE usar `result.IsFailure` antes de acessar `result.Value` no
+    pattern Result<T>. Exceção NullReferenceException vai vazar regra
+    de negócio como erro técnico.
+
+4.5 SEMPRE usar IDateTimeProvider em vez de DateTime.UtcNow diretamente
+    em código de produção (ainda não existe, é débito — quando criar,
+    fazer isso desde o início). Para testes de domínio, pode usar
+    DateTime.UtcNow diretamente até IDateTimeProvider existir.
+
+4.6 Currency padrão: BRL (real brasileiro). Toda criação de Money deve
+    passar pela MoneyFactory. O Currency é carregado no Money; mixing
+    currencies gera Result.Failure em todas as operações aritméticas.
+
+4.7 Se for mexer no Domain, LEMBRE-SE:
+      - Domain NÃO pode depender de MediatR (Clean Architecture)
+      - Domain NÃO pode depender de EF Core
+      - Domain NÃO pode depender de Logging
+      - Domain PODE usar Microsoft.Extensions.Logging.Abstractions? NÃO.
+        Pure domain. Sem dependências externas além de BCL.
+
+4.8 Ao adicionar um novo Domain Event:
+      1. Definir o record no arquivo Events/ do BC correspondente
+      2. Disparar de dentro do agregado (no método que muda o estado)
+      3. Se quiser um efeito in-process, criar IDomainEventHandler<T> na
+         Application/<BC>/EventHandlers/
+      4. Registrar no DI (próxima vez que o Program.cs da API for escrito)
+
+4.9 Ao criar um novo Command Handler:
+      - Injetar IDomainEventDispatcher
+      - Seguir a convenção 4.3
+      - Cobrir com testes (mocks de IRepository, IUnitOfWork, IEventPublisher)
+
+4.10 Se for mexer em AggregateRoot ou Entity:
+       - Verificar que AddDomainEvent é protected
+       - Verificar que ClearDomainEvents é public
+       - Garantir que eventos são disparados em métodos que MUDAM ESTADO,
+         não em métodos de leitura
+
+
+================================================================================
+5. TAREFAS PENDENTES (PRÓXIMAS RODADAS) — ORDEM SUGERIDA
+================================================================================
+
+RODADA 2026-07-22 (PRÓXIMA) — Escolher UM dos caminhos:
+
+OPÇÃO A — Fechar Application (BCs faltantes)
+  - Implementar BC Customers (Commands + ValueObject + Aggregates)
+  - Implementar BC Catalog (Commands + Queries)
+  - Implementar CRUD do BC Pricing
+  - Adicionar testes de Application para tudo o que existe + novo
+
+OPÇÃO B — Começar Infrastructure (para destravar API)
+  - AppDbContext + Fluent API
+  - Implementações de repositórios
+  - UnitOfWork com EF Core
+  - IEventPublisher com SNS
+  - InMemoryEventPublisher (para testes/dev local)
+  - IDateTimeProvider
+
+OPÇÃO C — Subir a API
+  - Substituir Program.cs (remover WeatherForecast)
+  - Endpoints de Cart, Order, Payment, Product
+  - Middleware Result<T> → ProblemDetails
+  - Health checks
+  - Swagger/OpenAPI
+  - docker-compose com Postgres + LocalStack (SNS/SQS)
+
+OPÇÃO D — Resolver débitos críticos
+  - 3.1 Outbox Pattern (complexo, alta recompensa)
+  - 3.2 Order.ApplyDiscount (simples, fecha o gap do cupom)
+  - 3.8 Idempotência do dispatcher (médio, evita bugs sutis)
+
+SUGESTÃO: B → A → D → C (Infra primeiro destrava testes de integração
+com banco; depois enriquece Application; depois resolve débitos; por
+último a API para fechar o loop end-to-end).
+
+Mas se quiser C primeiro para ter algo rodando, faz sentido também.
+
+
+================================================================================
+6. COMO RETOMAR O TRABALHO EM UMA NOVA CONVERSA
+================================================================================
+
+PASSO 1: No início da conversa, dizer ao Claude:
+
+  "Estou continuando o projeto NexusCommerce. Anexei dois arquivos:
+   01-codigo-criado-rodada-2026-07-21.txt  (todo o código desta rodada)
+   02-debitos-pontos-atencao-rodada-2026-07-21.txt  (débitos, débitos,
+   convenções e guia de retomada — LEIA ESTE PRIMEIRO)
+
+   Hoje quero trabalhar em: [ESCOLHER A TAREFA DA SEÇÃO 5]."
+
+PASSO 2: Se o Claude pedir contexto adicional, listar:
+  - Estrutura de pastas: src/NexusCommerce.{Domain,Application,Infrastructure,API}
+  - Solução: NexusCommerce.slnx
+  - Testes: NexusCommerce.Domain.Tests (xUnit, 109 testes passando)
+  - Camadas e dependências (ver seção 1 deste arquivo)
+  - Convenções (ver seção 4 deste arquivo)
+
+PASSO 3: Antes de CADA mudança significativa, pedir ao Claude para
+  apresentar um plano via EnterPlanMode (especialmente em débitos que
+  tocam várias camadas, ex: Outbox Pattern).
+
+PASSO 4: Após CADA mudança, rodar:
+  - dotnet build NexusCommerce.slnx
+  - dotnet test NexusCommerce.Domain.Tests
+  Se criou Application tests: dotnet test (sem filtro de projeto)
+
+
+================================================================================
+7. CONVENÇÕES E REGRAS CRÍTICAS (RESUMO)
+================================================================================
+
+7.1 REGRA DE OURO #1 — Não referenciar outros Agregados diretamente
+    Use apenas o ID do outro agregado e uma chamada ao seu repositório.
+    Exemplo: Order.AddItem recebe ProductId (não Product), e o caller
+             faz IProductRepository.GetByIdAsync separadamente.
+
+7.2 REGRA DE OURO #2 — Uma transação = um Aggregate Root
+    Se um Command Handler toca mais de um agregado (ex: ConvertCartToOrder
+    toca Cart e Order), faça DOIS CommitAsync — um por agregado.
+    Domain Events entre agregados são assíncronos via IEventPublisher
+    ou síncronos via IDomainEventDispatcher (mesma transação não).
+
+7.3 REGRA DE OURO #3 — Domain puro (sem dependências externas)
+    Domain não pode ter PackageReference além da BCL.
+    NUNCA adicionar MediatR, EF Core, Logging, etc. em NexusCommerce.Domain.
+
+7.4 REGRA DE OURO #4 — Result<T> para fluxo de negócio
+    Exceções apenas para infra (banco fora, rede caiu, disco cheio).
+    Toda regra de negócio que pode falhar → Result.Failure("motivo").
+    Toda regra que pode falhar carregando valor → Result<T>.Failure(motivo)
+                                                      .Success(valor).
+
+7.5 REGRA DE OURO #5 — Domain Events são fatos consumados
+    Disparar evento APÓS mutar o estado. NUNCA antes. NUNCA condicional
+    ao sucesso de uma chamada externa.
+
+7.6 REGRA DE OURO #6 — PublishAsync/DispatchAsync APÓS CommitAsync
+    NUNCA antes. Ordem: Commit → Publish → Dispatch → ClearDomainEvents.
+    Violar isso causa eventos sendo consumidos antes da persistência.
+
+7.7 REGRA DE OURO #7 — Testes de domínio SEM mocks
+    Agregados, Value Objects, Domain Services são testados com FluentAssertions
+    diretamente. Sem Moq, sem repositório fake, sem IRepository.
+    Mocks só entram nos testes de Application/Handlers.
+
+7.8 REGRA DE OURO #8 — AggregateRoot.ClearDomainEvents após publicação
+    Para evitar republicação acidental no próximo commit do mesmo agregado.
+
+7.9 REGRA DE OURO #9 — Domain Events não MediatR
+    Use IDomainEventHandler<T> (interface nossa em Application.Common).
+    MediatR é para Commands/Queries. Domain fica desacoplado de MediatR.
+
+7.10 CONVENÇÃO DE NAMING:
+      - Past tense para eventos: OrderCreatedEvent, OrderItemAddedEvent
+      - Imperativo para comandos: CreateOrderCommand, AddItemToCartCommand
+      - Sufixo Handler para todos: CreateOrderCommandHandler
+      - Eventos em past, comandos em imperativo
+      - Sufixos de agregado: Order, Cart, Payment, Product, Customer
+      - Past tense de agregado: OrderId, CartId, ProductId, CustomerId
+
+
+================================================================================
+8. VERIFICAÇÃO ATUAL (BUILD/TESTES)
+================================================================================
+
+  dotnet build NexusCommerce.slnx
+  → Build succeeded.
+  → 0 Errors, 0 Warnings.
+  → Todos os 5 projetos compilam (Domain, Application, Infrastructure, API, Tests).
+
+  dotnet test NexusCommerce.Domain.Tests
+  → Test summary: passed!
+  → 109/109 tests passed, 0 failed, 0 skipped.
+
+  Projetos:
+    - NexusCommerce.Domain           → compila, 109 testes passando
+    - NexusCommerce.Application      → compila, 0 testes (sem cobertura de Handler)
+    - NexusCommerce.Infrastructure   → compila, sem implementação concreta ainda
+    - NexusCommerce.API              → compila, Program.cs é template WeatherForecast
+    - NexusCommerce.Domain.Tests     → xUnit + FluentAssertions
+
+
+================================================================================
+9. NOTAS PEDAGÓGICAS E ARQUIVOS DE REFERÊNCIA
+================================================================================
+
+9.1 Documentação interna (NexusCommerce/documentação/):
+    - nexuscommerce-design-estrategico-ddd.md  (design estratégico, 9 regras de ouro)
+    - nexuscommerce-arquitetura-codigo.md       (estrutura de código, convenções)
+    - nexuscommerce-estrutura-projeto.md        (estrutura de pastas, BCs)
+    - nexuscommerce-guia-implementacao.md       (guia de implementação por BC)
+
+9.2 Onde achar cada coisa (caminhos relativos a NexusCommerce/):
+    - Domain Events de Sales:      src/NexusCommerce.Domain/Events/OrderEvents.cs
+    - Domain Events de ShoppingCart: src/NexusCommerce.Domain/Events/CartEvents.cs
+    - Domain Events de Payments:   src/NexusCommerce.Domain/Events/PaymentEvents.cs
+    - Domain Events de Pricing:    src/NexusCommerce.Domain/Events/PromotionEvents.cs
+    - Agregados Sales:             src/NexusCommerce.Domain/Sales/
+    - Agregados ShoppingCart:      src/NexusCommerce.Domain/ShoppingCart/
+    - Agregados Catalog:           src/NexusCommerce.Domain/Catalog/
+    - Agregados Customers:         src/NexusCommerce.Domain/Customers/
+    - Agregados Pricing:           src/NexusCommerce.Domain/Pricing/
+    - Agregados Payments:          src/NexusCommerce.Domain/Payments/
+    - Value Objects:               src/NexusCommerce.Domain/ValueObjects/
+    - Enums:                       src/NexusCommerce.Domain/Enums/
+    - Common (Result, AggregateRoot, IDomainEvent, IUnitOfWork, etc.):
+                                   src/NexusCommerce.Domain/Common/
+    - Application Commands:        src/NexusCommerce.Application/<BC>/Commands/
+    - Application Queries:         src/NexusCommerce.Application/<BC>/Queries/  (vazio)
+    - Application EventHandlers:   src/NexusCommerce.Application/<BC>/EventHandlers/
+    - Application Common:          src/NexusCommerce.Application/Common/
+    - Infrastructure Messaging:    src/NexusCommerce.Infrastructure/Messaging/
+    - Infrastructure Pricing:      src/NexusCommerce.Infrastructure/Pricing/
+    - API:                         src/NexusCommerce.API/ (template)
+
+9.3 Testes de domínio existentes (amostra):
+    - src/NexusCommerce.Domain.Tests/Sales/OrderTests.cs
+    - src/NexusCommerce.Domain.Tests/ShoppingCart/CartTests.cs
+    - src/NexusCommerce.Domain.Tests/Catalog/ProductTests.cs
+    - src/NexusCommerce.Domain.Tests/Pricing/PromotionTests.cs
+    - src/NexusCommerce.Domain.Tests/Payments/PaymentTests.cs
+    - src/NexusCommerce.Domain.Tests/ValueObjects/MoneyTests.cs
+    (109 testes no total — ver contagem exata com `dotnet test`)
+
+
+================================================================================
+10. HISTÓRICO DE DECISÕES IMPORTANTES
+================================================================================
+
+2026-07-21 (esta rodada):
+
+  D1. Stock reservation acontece em EventHandler, não no Command Handler.
+      → CreateOrderCommandHandler apenas checa. OrderCreatedEventHandler reserva.
+      → Motivo: Regra de Ouro #2 (1 transação = 1 agregado). Order e Product
+        não podem ser commitados na mesma transação atômica.
+
+  D2. OrderCreatedEvent NÃO carrega items no payload.
+      → Consumer lê o Order via IOrderRepository.GetWithItemsAsync.
+      → Motivo: evita denormalização que precisa ser refeita a cada item
+        adicionado. Mais limpo com o modelo de "1 evento por mudança".
+
+  D3. IDomainEventDispatcher usa IServiceProvider + reflection, não MediatR.
+      → Motivo: Domain não pode depender de MediatR. Mantém Clean Architecture.
+
+  D4. OrderItemQuantityUpdatedEvent e CartItemQuantityUpdatedEvent adicionados.
+      → Motivo: distinguir "item novo" de "quantidade mudou". Antes sempre
+        era OrderItemAddedEvent mesmo em item existente, o que era incorreto.
+
+  D5. Cupom inválido é IGNORADO silenciosamente, não bloqueia o checkout.
+      → Motivo: UX commerce padrão (Amazon, Mercado Livre, etc). Cliente
+        pode prosseguir sem desconto.
+
+  D6. Order.ApplyDiscount é roadmap.
+      → KISS nesta fase. Promotion.ApplyDiscount retorna o Money com
+        desconto, mas Order.Total não é sobrescrito (cupom calculado e
+        descartado). Documentado nos headers.
+
+  D7. MediatR continua sendo usado para Commands/Queries na API.
+      → Só Domain Events usam a interface nossa (IDomainEventHandler<T>).
+
+  D8. Outbox Pattern + Idempotência é roadmap (não bloqueia esta fase).
+      → Race window entre CreateOrder e OrderCreatedEventHandler é conhecida.
+      → Para sistemas com tráfego real, é DÉBITO CRÍTICO. Documentado.
+
+
+================================================================================
+11. CHANGELOG DESTA RODADA
+================================================================================
+
+2026-07-21:
+  [+] Criado: Application/Common/IDomainEventDispatcher.cs
+  [+] Criado: Application/Common/IDomainEventHandler.cs
+  [+] Criado: Application/Common/IPromotionService.cs
+  [+] Criado: Application/Sales/EventHandlers/OrderCreatedEventHandler.cs
+  [+] Criado: Application/Sales/EventHandlers/PaymentConfirmedEventHandler.cs
+  [+] Criado: Infrastructure/Messaging/InMemoryDomainEventDispatcher.cs
+  [+] Criado: Infrastructure/Pricing/StubPromotionService.cs
+  [~] Domain/Events/OrderEvents.cs: +OrderItemQuantityUpdatedEvent, doc OrderCreatedEvent
+  [~] Domain/Events/CartEvents.cs: +CartItemQuantityUpdatedEvent
+  [~] Domain/Sales/Order.cs: AddItem dispara OrderItemQuantityUpdatedEvent no caminho existente
+  [~] Domain/ShoppingCart/Cart.cs: AddItem dispara CartItemQuantityUpdatedEvent no caminho existente
+  [~] Application/Application.csproj: +Microsoft.Extensions.Logging.Abstractions 9.0.0
+  [~] Infrastructure/Infrastructure.csproj: +Microsoft.Extensions.Logging.Abstractions 9.0.0
+  [~] 11 Command Handlers: +IDomainEventDispatcher injection + convenção Commit→Publish→Dispatch→Clear
+  [~] ShoppingCart/Commands/ConvertCartToOrderCommand.cs: +PromotionCode opcional
+  [-] Removido: Domain/Class1.cs, Application/Class1.cs, Infrastructure/Class1.cs
+  [-] Removido: Domain.Tests/UnitTest1.cs
+
+
+================================================================================
+FIM DO ARQUIVO 2
+================================================================================
