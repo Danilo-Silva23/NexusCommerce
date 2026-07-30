@@ -6,27 +6,21 @@ using NexusCommerce.Domain.ValueObjects;
 
 namespace NexusCommerce.Application.Payments.Queries;
 
-public sealed class GetPaymentByOrderIdQueryHandler : IRequestHandler<GetPaymentByOrderIdQuery, Result<PaymentDto>>
+public sealed class GetPaymentByOrderIdQueryHandler(IPaymentRepository paymentRepository)
+    : IRequestHandler<GetPaymentByOrderIdQuery, Result<PaymentDto>>
 {
-    private readonly IPaymentRepository _paymentRepository;
-
-    public GetPaymentByOrderIdQueryHandler(IPaymentRepository paymentRepository)
-    {
-        _paymentRepository = paymentRepository;
-    }
-
     public async Task<Result<PaymentDto>> Handle(GetPaymentByOrderIdQuery request, CancellationToken cancellationToken)
     {
         var orderIdResult = OrderId.Create(request.OrderId);
         if (orderIdResult.IsFailure)
             return Result.Failure<PaymentDto>(orderIdResult.Error);
 
-        var payment = await _paymentRepository.GetByOrderIdAsync(orderIdResult.Value, cancellationToken);
+        var payment = await paymentRepository.GetByOrderIdAsync(orderIdResult.Value, cancellationToken);
         if (payment is null)
-            return Result.Failure<PaymentDto>("Payment not found for this order.");
+            return Result.Failure<PaymentDto>("Payment not found for this order.", ErrorType.NotFound);
 
         var dto = new PaymentDto(
-            payment.Id,
+            payment.Id.Value,
             payment.OrderId.Value,
             payment.Amount.Amount,
             payment.Amount.Currency,

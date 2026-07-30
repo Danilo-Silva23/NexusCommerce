@@ -6,24 +6,18 @@ using NexusCommerce.Domain.ValueObjects;
 
 namespace NexusCommerce.Application.Sales.Queries;
 
-public sealed class GetOrderByIdQueryHandler : IRequestHandler<GetOrderByIdQuery, Result<OrderDto>>
+public sealed class GetOrderByIdQueryHandler(IOrderRepository orderRepository)
+    : IRequestHandler<GetOrderByIdQuery, Result<OrderDto>>
 {
-    private readonly IOrderRepository _orderRepository;
-
-    public GetOrderByIdQueryHandler(IOrderRepository orderRepository)
-    {
-        _orderRepository = orderRepository;
-    }
-
     public async Task<Result<OrderDto>> Handle(GetOrderByIdQuery request, CancellationToken cancellationToken)
     {
         var orderIdResult = OrderId.Create(request.OrderId);
         if (orderIdResult.IsFailure)
             return Result.Failure<OrderDto>(orderIdResult.Error);
 
-        var order = await _orderRepository.GetWithItemsAsync(orderIdResult.Value, cancellationToken);
+        var order = await orderRepository.GetWithItemsAsync(orderIdResult.Value, cancellationToken);
         if (order is null)
-            return Result.Failure<OrderDto>("Order not found.");
+            return Result.Failure<OrderDto>("Order not found.", ErrorType.NotFound);
 
         var itemDtos = order.Items
             .Select(item => new OrderItemDto(

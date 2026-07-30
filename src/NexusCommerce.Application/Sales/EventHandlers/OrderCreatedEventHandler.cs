@@ -11,19 +11,18 @@ namespace NexusCommerce.Application.Sales.EventHandlers;
 /// <summary>
 /// Reage a OrderCreatedEvent reservando estoque para cada item do pedido.
 ///
-/// Regra de Ouro #2: cada reserva/liberação é sua própria transação atômica
-/// via IUnitOfWork.CommitAsync — nunca compartilha commit com o Order.
+/// CORREÇÃO (fechando o Débito #3, parte 2): cada commit dentro do loop de
+/// reserva agora usa CommitOrConflictAsync. Se dois OrderCreatedEventHandler
+/// concorrentes tentarem reservar o MESMO Product ao mesmo tempo, o segundo
+/// a commitar recebe um conflito de concorrência (Version desatualizado) em
+/// vez de sobrescrever silenciosamente a reserva do primeiro (lost update).
+/// Um conflito aqui entra na MESMA lista de "failures" que insuficiência de
+/// estoque — resulta na mesma compensação (libera o que já reservou, cancela
+/// o Order) em vez de deixar o pedido em estado inconsistente.
 ///
-/// CORREÇÃO (auditoria 2026-07-21): antes, uma falha de reserva em qualquer
-/// item só era logada (LogWarning) e o loop continuava — o pedido ficava
-/// com reserva PARCIAL, sem que ninguém compensasse isso. Agora: se qualquer
-/// item falhar, o handler libera (ReleaseStock) tudo que já reservou nesta
-/// execução e cancela o Order.
-///
-/// Isso NÃO fecha o Débito #3 (ainda existe uma janela de corrida entre a
-/// checagem de disponibilidade em CreateOrderCommandHandler e a reserva
-/// aqui) — apenas garante que uma falha detectada não seja silenciosamente
-/// ignorada. A solução completa da corrida é o roadmap de Outbox Pattern.
+/// Isso fecha o Débito #3 na parte de DETECÇÃO+REAÇÃO. O que ainda não existe
+/// é retry automático (o cliente precisa tentar de novo o checkout) — ver
+/// nota em UnitOfWorkExtensions.
 /// </summary>
 public sealed class OrderCreatedEventHandler(
     IOrderRepository orderRepository,
@@ -74,7 +73,22 @@ public sealed class OrderCreatedEventHandler(
             }
 
             productRepository.Update(product);
-            await unitOfWork.CommitAsync(cancellationToken);
+
+            var commitResult = await unitOfWork.CommitOrConflictAsync(cancellationToken);
+            if (commitResult.IsFailure)
+            {
+                // Conflito de concorrência: outro processo alterou este Product
+                // entre o GetByIdAsync e este commit. Trata como mais uma falha
+                // de reserva — entra na mesma compensação no final do método.
+                failures.Add($"Product {item.ProductId}: {commitResult.Error}");
+                logger.LogWarning(
+                    "Concurrency conflict reserving stock for product {ProductId} in order {OrderId}: {Error}",
+                    item.ProductId,
+                    order.Id,
+                    commitResult.Error);
+                continue;
+            }
+
             await eventPublisher.PublishAsync(product.DomainEvents, cancellationToken);
             await domainEventDispatcher.DispatchAsync(product.DomainEvents, cancellationToken);
             product.ClearDomainEvents();
@@ -95,9 +109,6 @@ public sealed class OrderCreatedEventHandler(
             var releaseResult = product.ReleaseStock(order.Id, quantity);
             if (releaseResult.IsFailure)
             {
-                // Não deveria acontecer (acabamos de reservar essa quantidade), mas
-                // se acontecer, registramos como erro crítico — estoque pode ficar
-                // reservado indefinidamente para um pedido cancelado.
                 logger.LogError(
                     "Compensation failed: could not release stock for product {ProductId} on order {OrderId}: {Error}",
                     product.Id,
@@ -107,7 +118,22 @@ public sealed class OrderCreatedEventHandler(
             }
 
             productRepository.Update(product);
-            await unitOfWork.CommitAsync(cancellationToken);
+
+            var releaseCommitResult = await unitOfWork.CommitOrConflictAsync(cancellationToken);
+            if (releaseCommitResult.IsFailure)
+            {
+                // Compensação em si sofrendo conflito de concorrência é um cenário
+                // raro e sério (estoque pode ficar preso reservado indefinidamente
+                // pra um pedido que será cancelado). Loga como crítico; não há
+                // retry automático nesta fase.
+                logger.LogError(
+                    "Compensation commit conflict releasing stock for product {ProductId} on order {OrderId}: {Error}",
+                    product.Id,
+                    order.Id,
+                    releaseCommitResult.Error);
+                continue;
+            }
+
             await eventPublisher.PublishAsync(product.DomainEvents, cancellationToken);
             await domainEventDispatcher.DispatchAsync(product.DomainEvents, cancellationToken);
             product.ClearDomainEvents();
@@ -124,7 +150,17 @@ public sealed class OrderCreatedEventHandler(
         }
 
         orderRepository.Update(order);
-        await unitOfWork.CommitAsync(cancellationToken);
+
+        var cancelCommitResult = await unitOfWork.CommitOrConflictAsync(cancellationToken);
+        if (cancelCommitResult.IsFailure)
+        {
+            logger.LogError(
+                "Concurrency conflict cancelling order {OrderId} after stock reservation failure: {Error}",
+                order.Id,
+                cancelCommitResult.Error);
+            return;
+        }
+
         await eventPublisher.PublishAsync(order.DomainEvents, cancellationToken);
         await domainEventDispatcher.DispatchAsync(order.DomainEvents, cancellationToken);
         order.ClearDomainEvents();

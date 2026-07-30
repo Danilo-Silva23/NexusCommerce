@@ -30,14 +30,11 @@ public sealed class AddItemToCartCommandHandler(
 
         var product = await productRepository.GetByIdAsync(productIdResult.Value, cancellationToken);
         if (product is null)
-            return Result.Failure<Guid>("Product not found.");
+            return Result.Failure<Guid>("Product not found.", ErrorType.NotFound);
 
         if (!product.IsActive)
             return Result.Failure<Guid>("Product is not available for purchase.");
 
-        // Estoque NÃO é validado aqui de propósito: o carrinho é estado
-        // transitório/pré-checkout. A checagem definitiva acontece em
-        // ConvertCartToOrderCommand.
         var cart = await cartRepository.GetActiveByCustomerAsync(customerIdResult.Value, cancellationToken);
         var isNewCart = cart is null;
         cart ??= Cart.Create(customerIdResult.Value);
@@ -51,7 +48,10 @@ public sealed class AddItemToCartCommandHandler(
         else
             cartRepository.Update(cart);
 
-        await unitOfWork.CommitAsync(cancellationToken);
+        var commitResult = await unitOfWork.CommitOrConflictAsync(cancellationToken);
+        if (commitResult.IsFailure)
+            return Result.Failure<Guid>(commitResult.Error, commitResult.ErrorType);
+
         await eventPublisher.PublishAsync(cart.DomainEvents, cancellationToken);
         await domainEventDispatcher.DispatchAsync(cart.DomainEvents, cancellationToken);
         cart.ClearDomainEvents();

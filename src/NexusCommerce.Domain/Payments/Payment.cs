@@ -5,7 +5,7 @@ using NexusCommerce.Domain.ValueObjects;
 
 namespace NexusCommerce.Domain.Payments;
 
-public sealed class Payment : AggregateRoot<Guid>
+public sealed class Payment : AggregateRoot<PaymentId>
 {
     public OrderId OrderId { get; private set; } = null!;
     public Money Amount { get; private set; } = null!;
@@ -17,7 +17,7 @@ public sealed class Payment : AggregateRoot<Guid>
 
     private Payment() { }
 
-    private Payment(OrderId orderId, Money amount) : base(Guid.NewGuid())
+    private Payment(PaymentId id, OrderId orderId, Money amount) : base(id)
     {
         OrderId = orderId;
         Amount = amount;
@@ -27,7 +27,7 @@ public sealed class Payment : AggregateRoot<Guid>
 
     public static Payment Initiate(OrderId orderId, Money amount)
     {
-        var payment = new Payment(orderId, amount);
+        var payment = new Payment(PaymentId.New(), orderId, amount);
         payment.AddDomainEvent(new PaymentInitiatedEvent(payment.Id, orderId, amount));
         return payment;
     }

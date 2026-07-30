@@ -7,13 +7,16 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="Microsoft.AspNetCore.OpenApi" Version="10.0.9" />
+    <PackageReference Include="MediatR" Version="14.2.0" />
+    <PackageReference Include="Microsoft.AspNetCore.OpenApi" Version="10.0.10" />
+    <PackageReference Include="Microsoft.EntityFrameworkCore.Relational" Version="10.0.10" />
     <PackageReference Include="Microsoft.OpenApi" Version="2.7.5" />
   </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\NexusCommerce.Application\NexusCommerce.Application.csproj" />
     <ProjectReference Include="..\NexusCommerce.Infrastructure\NexusCommerce.Infrastructure.csproj" />
+    <ProjectReference Include="..\NexusCommerce.Domain\NexusCommerce.Domain.csproj" />
   </ItemGroup>
 
 </Project>

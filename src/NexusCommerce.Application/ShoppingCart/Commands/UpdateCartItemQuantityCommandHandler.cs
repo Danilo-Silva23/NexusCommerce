@@ -28,14 +28,18 @@ public sealed class UpdateCartItemQuantityCommandHandler(
 
         var cart = await cartRepository.GetByIdAsync(cartIdResult.Value, cancellationToken);
         if (cart is null)
-            return Result.Failure("Cart not found.");
+            return Result.Failure("Cart not found.", ErrorType.NotFound);
 
         var updateResult = cart.UpdateItemQuantity(productIdResult.Value, quantityResult.Value);
         if (updateResult.IsFailure)
             return updateResult;
 
         cartRepository.Update(cart);
-        await unitOfWork.CommitAsync(cancellationToken);
+
+        var commitResult = await unitOfWork.CommitOrConflictAsync(cancellationToken);
+        if (commitResult.IsFailure)
+            return commitResult;
+
         await eventPublisher.PublishAsync(cart.DomainEvents, cancellationToken);
         await domainEventDispatcher.DispatchAsync(cart.DomainEvents, cancellationToken);
         cart.ClearDomainEvents();

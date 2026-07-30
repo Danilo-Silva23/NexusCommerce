@@ -24,7 +24,7 @@ public sealed class CreateOrderCommandHandler(
 
         var customerExists = await customerRepository.ExistsAsync(customerIdResult.Value, cancellationToken);
         if (!customerExists)
-            return Result.Failure<Guid>("Customer not found.");
+            return Result.Failure<Guid>("Customer not found.", ErrorType.NotFound);
 
         if (request.Items.Count == 0)
             return Result.Failure<Guid>("Order must contain at least one item.");
@@ -48,7 +48,7 @@ public sealed class CreateOrderCommandHandler(
             var product = products.FirstOrDefault(p => p.Id == productId);
 
             if (product is null)
-                return Result.Failure<Guid>($"Product {itemRequest.ProductId} not found.");
+                return Result.Failure<Guid>($"Product {itemRequest.ProductId} not found.", ErrorType.NotFound);
 
             if (!product.IsActive)
                 return Result.Failure<Guid>($"Product {itemRequest.ProductId} is not available for purchase.");
@@ -57,8 +57,6 @@ public sealed class CreateOrderCommandHandler(
             if (quantityResult.IsFailure)
                 return Result.Failure<Guid>(quantityResult.Error);
 
-            // Checagem de disponibilidade: a reserva EFETIVA acontece em
-            // OrderCreatedEventHandler (Regra de Ouro #2: 1 transação = 1 agregado).
             if (quantityResult.Value.Value > product.Inventory.AvailableQuantity)
                 return Result.Failure<Guid>($"Product {itemRequest.ProductId} has insufficient stock.");
 
@@ -68,7 +66,11 @@ public sealed class CreateOrderCommandHandler(
         }
 
         await orderRepository.AddAsync(order, cancellationToken);
-        await unitOfWork.CommitAsync(cancellationToken);
+
+        var commitResult = await unitOfWork.CommitOrConflictAsync(cancellationToken);
+        if (commitResult.IsFailure)
+            return Result.Failure<Guid>(commitResult.Error, commitResult.ErrorType);
+
         await eventPublisher.PublishAsync(order.DomainEvents, cancellationToken);
         await domainEventDispatcher.DispatchAsync(order.DomainEvents, cancellationToken);
         order.ClearDomainEvents();

@@ -35,7 +35,10 @@ public sealed class Product : AggregateRoot<ProductId>
         if (inventoryResult.IsFailure)
             return Result.Failure<Product>(inventoryResult.Error);
 
-        return Result.Success(new Product(productId, name.Trim(), price, inventoryResult.Value));
+        var product = new Product(productId, name.Trim(), price, inventoryResult.Value);
+        product.AddDomainEvent(new ProductRegisteredEvent(product.Id, product.Name, product.Price));
+
+        return Result.Success(product);
     }
 
     public Result ChangePrice(Money newPrice)
@@ -75,6 +78,26 @@ public sealed class Product : AggregateRoot<ProductId>
     }
 
     public Result CommitReservedStock(Quantity quantity) => Inventory.Commit(quantity);
+
+    /// <summary>
+    /// Aumenta o estoque disponível (ex: chegada de novo lote do fornecedor).
+    /// Antes desta adição não existia NENHUM caminho público para repor
+    /// estoque — Inventory.Replenish era internal e Product não expunha
+    /// wrapper público.
+    /// </summary>
+    public Result ReplenishStock(int amount)
+    {
+        if (!IsActive)
+            return Result.Failure("Cannot replenish stock for an inactive product.");
+
+        if (amount <= 0)
+            return Result.Failure("Replenish amount must be greater than zero.");
+
+        Inventory.Replenish(amount);
+        AddDomainEvent(new ProductStockReplenishedEvent(Id, amount));
+
+        return Result.Success();
+    }
 
     public Result Deactivate()
     {

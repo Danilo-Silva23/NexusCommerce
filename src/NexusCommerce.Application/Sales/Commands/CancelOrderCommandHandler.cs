@@ -20,14 +20,18 @@ public sealed class CancelOrderCommandHandler(
 
         var order = await orderRepository.GetWithItemsAsync(orderIdResult.Value, cancellationToken);
         if (order is null)
-            return Result.Failure("Order not found.");
+            return Result.Failure("Order not found.", ErrorType.NotFound);
 
         var cancelResult = order.Cancel(request.Reason);
         if (cancelResult.IsFailure)
             return cancelResult;
 
         orderRepository.Update(order);
-        await unitOfWork.CommitAsync(cancellationToken);
+
+        var commitResult = await unitOfWork.CommitOrConflictAsync(cancellationToken);
+        if (commitResult.IsFailure)
+            return commitResult;
+
         await eventPublisher.PublishAsync(order.DomainEvents, cancellationToken);
         await domainEventDispatcher.DispatchAsync(order.DomainEvents, cancellationToken);
         order.ClearDomainEvents();

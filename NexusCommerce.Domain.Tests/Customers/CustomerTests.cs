@@ -45,14 +45,33 @@ public class CustomerTests
     }
 
     [Fact]
-    public void ChangeEmail_ShouldUpdateEmailValue()
+    public void ChangeEmail_ToNewValue_ShouldUpdateEmailAndRaiseEvent()
     {
         var customer = Customer.Create("Danilo Silva", TestBuilders.ValidEmail()).Value;
+        customer.ClearDomainEvents();
         var newEmail = Email.Create("novo.email@nexuscommerce.com").Value;
 
         var result = customer.ChangeEmail(newEmail);
 
         result.IsSuccess.Should().BeTrue();
         customer.Email.Should().Be(newEmail);
+
+        var domainEvent = customer.DomainEvents.Should().ContainSingle(e => e is CustomerEmailChangedEvent)
+            .Which.Should().BeOfType<CustomerEmailChangedEvent>().Subject;
+        domainEvent.OldEmail.Value.Should().Be("cliente@nexuscommerce.com");
+        domainEvent.NewEmail.Should().Be(newEmail);
+    }
+
+    [Fact]
+    public void ChangeEmail_ToSameValue_ShouldSucceedWithoutRaisingEvent()
+    {
+        var email = TestBuilders.ValidEmail();
+        var customer = Customer.Create("Danilo Silva", email).Value;
+        customer.ClearDomainEvents();
+
+        var result = customer.ChangeEmail(email);
+
+        result.IsSuccess.Should().BeTrue();
+        customer.DomainEvents.Should().BeEmpty();
     }
 }

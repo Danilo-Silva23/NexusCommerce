@@ -9,16 +9,12 @@ namespace NexusCommerce.Application.Sales.EventHandlers;
 /// <summary>
 /// Reage a PaymentConfirmedEvent confirmando o Order correspondente.
 ///
-/// Regra de Ouro #2: este handler toca APENAS o agregado Order.
-///
-/// CORREÇÃO (auditoria 2026-07-21): quando order.Confirm() falha, o pagamento
-/// já foi confirmado (dinheiro capturado) mas o pedido não pôde acompanhar —
-/// isso é uma inconsistência financeira real, não um aviso operacional
-/// comum. Elevado de LogWarning para LogError.
-///
-/// TODO (roadmap Débito #3): hoje isso só fica registrado em log. Falta uma
-/// fila de reconciliação/dead-letter para intervenção manual — Payment não
-/// expõe uma operação de estorno automático nesta fase do projeto.
+/// CORREÇÃO (fechando Débito #3 aqui também): commit agora usa
+/// CommitOrConflictAsync. Um conflito de concorrência neste ponto (Order
+/// alterado por outra operação entre o GetWithItemsAsync e este commit)
+/// entra na MESMA categoria de "não pôde confirmar" que já existia pra
+/// order.Confirm() falhar — LogError + necessidade de reconciliação manual,
+/// sem retry automático.
 /// </summary>
 public sealed class PaymentConfirmedEventHandler(
     IOrderRepository orderRepository,
@@ -52,7 +48,18 @@ public sealed class PaymentConfirmedEventHandler(
         }
 
         orderRepository.Update(order);
-        await unitOfWork.CommitAsync(cancellationToken);
+
+        var commitResult = await unitOfWork.CommitOrConflictAsync(cancellationToken);
+        if (commitResult.IsFailure)
+        {
+            logger.LogError(
+                "Payment {PaymentId} was confirmed but order {OrderId} could not be committed due to a concurrency conflict: {Error}. Manual reconciliation required.",
+                notification.PaymentId,
+                order.Id,
+                commitResult.Error);
+            return;
+        }
+
         await eventPublisher.PublishAsync(order.DomainEvents, cancellationToken);
         await domainEventDispatcher.DispatchAsync(order.DomainEvents, cancellationToken);
         order.ClearDomainEvents();

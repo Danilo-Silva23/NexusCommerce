@@ -15,6 +15,9 @@ internal sealed class FakeProductRepository : IProductRepository
     public Task<IReadOnlyList<Product>> GetByIdsAsync(IEnumerable<ProductId> ids, CancellationToken cancellationToken = default) =>
         Task.FromResult<IReadOnlyList<Product>>(ids.Where(_products.ContainsKey).Select(id => _products[id]).ToList());
 
+    public Task<IReadOnlyList<Product>> GetActiveAsync(CancellationToken cancellationToken = default) =>
+        Task.FromResult<IReadOnlyList<Product>>(_products.Values.Where(p => p.IsActive).ToList());
+
     public Task AddAsync(Product aggregate, CancellationToken cancellationToken = default)
     {
         _products[aggregate.Id] = aggregate;
